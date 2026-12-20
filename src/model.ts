@@ -28,14 +28,28 @@ export type SocialLinks = {
   other?: string;
 };
 
+export type StoreSize = "small" | "mid" | "large";
+
+export type FindingDetail = {
+  title: string;
+  severity: "critical" | "warning" | "info";
+  category: "Crawlability" | "On-page SEO" | "Technical" | "Structured data";
+  url: string;
+  measured: string;
+  threshold: string;
+  family?: "title" | "meta-description" | "h1" | "other";
+};
+
 export type Lead = {
   domain: string;
+  rootDomain?: string;
   website?: string;
   name: string;
   country: string;
   platform: string;
   score: number | null;
   issues: string[];
+  findings?: FindingDetail[];
   critical: number;
   niche: string;
   email?: string;
@@ -44,6 +58,8 @@ export type Lead = {
   socialLinks?: SocialLinks;
   tech?: string;
   status: string;
+  storeSize?: StoreSize;
+  source?: string;
   logo?: number;
   metrics?: Record<string, number | null>;
   categories?: Record<string, number | null>;
@@ -112,6 +128,7 @@ export type Job = {
   target: number;
   threshold: number;
   paid: boolean;
+  storeSize?: "small-mid" | "small" | "all";
   status: string;
   progress: {
     discovered: number;
@@ -124,6 +141,7 @@ export type Job = {
     phonesFound?: number;
     socialsFound?: number;
     pagesScanned?: number;
+    source?: string;
     startedAt?: string;
     finishedAt?: string;
     workerCount?: number;

@@ -4,6 +4,8 @@ import {
   buildCsvContent,
   buildExportRows,
   computeExportSummary,
+  countEmails,
+  filterAuditedLeads,
   sanitizeCsvCell,
   splitSocialColumns,
 } from "./export-utils";
@@ -15,12 +17,13 @@ const sampleLead: Lead = {
   name: "Oak & Ember",
   country: "US",
   platform: "Shopify",
+  storeSize: "small",
   score: 38,
   issues: ["Missing meta descriptions", "No XML sitemap", "Missing H1 tags"],
   critical: 2,
   niche: "Home decor",
-  email: "hello@oakandember.co, sales@oakandember.co",
-  phone: "+1 555-301-4455",
+  email: "hello@oakandember.co, sales@oakandember.co, brand@oakandember.compress",
+  phone: "+1 555-301-4455, 718-366-3540info@bad.com",
   social: "https://instagram.com/oakandember, https://facebook.com/oakandember",
   socialLinks: {
     instagram: "https://instagram.com/oakandember",
@@ -38,6 +41,18 @@ const sampleLead: Lead = {
   },
 };
 
+const failedLead: Lead = {
+  domain: "blocked-store.example",
+  name: "Blocked Store",
+  country: "US",
+  platform: "Unknown",
+  score: null,
+  issues: ["Audit unavailable"],
+  critical: 0,
+  niche: "Skincare",
+  status: "unknown",
+};
+
 test("splitSocialColumns merges structured and raw links without duplicates", () => {
   const res = splitSocialColumns(sampleLead.social, sampleLead.socialLinks);
   assert.equal(res.instagram, "https://instagram.com/oakandember");
@@ -46,13 +61,23 @@ test("splitSocialColumns merges structured and raw links without duplicates", ()
   assert.equal(res.all.split("\n").length, 3);
 });
 
-test("buildExportRows and computeExportSummary produce complete executive metrics", () => {
-  const rows = buildExportRows([sampleLead]);
+test("buildExportRows filters out failed rows by default and strips malformed contacts", () => {
+  const filtered = filterAuditedLeads([sampleLead, failedLead], false);
+  assert.equal(filtered.auditedCount, 1);
+  assert.equal(filtered.excludedFailedCount, 1);
+
+  const rows = buildExportRows([sampleLead, failedLead], false);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].businessName, "Oak & Ember");
-  assert.equal(rows[0].website, "https://oakandember.co");
-  assert.equal(rows[0].country, "United States");
-  assert.equal(rows[0].issues.split("\n").length, 3);
+  assert.equal(rows[0].storeSize, "Small");
+  assert.equal(rows[0].email, "hello@oakandember.co\nsales@oakandember.co");
+  assert.equal(rows[0].phone, "+1 555-301-4455");
+  assert.equal(countEmails([sampleLead]), 2);
+
+  const withFailed = buildExportRows([sampleLead, failedLead], true);
+  assert.equal(withFailed.length, 2);
+  assert.equal(withFailed[1].status, "Failed (Not audited)");
+
   const summary = computeExportSummary(rows);
   assert.equal(summary.total, 1);
   assert.equal(summary.withEmail, 1);
@@ -68,6 +93,7 @@ test("sanitizeCsvCell guards against formula injection", () => {
   const csv = buildCsvContent(buildExportRows([sampleLead]));
   assert.ok(csv.startsWith("\ufeff"));
   assert.ok(csv.includes("Business Name"));
+  assert.ok(csv.includes("Store Size"));
   assert.ok(csv.includes("Instagram"));
   assert.ok(csv.includes("Oak & Ember"));
 });

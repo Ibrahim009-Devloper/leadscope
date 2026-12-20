@@ -29,6 +29,7 @@ export type ExportRowData = {
   country: string;
   niche: string;
   platform: string;
+  storeSize: string;
   status: string;
   score: number | null;
   critical: number;
@@ -71,10 +72,11 @@ export const EXPORT_COLUMNS: Array<{
   { key: "country", header: "Country", minWidth: 16, maxWidth: 24, align: "left" },
   { key: "niche", header: "Niche / Keyword", minWidth: 18, maxWidth: 28, align: "left" },
   { key: "platform", header: "Platform", minWidth: 14, maxWidth: 20, align: "center" },
-  { key: "status", header: "Status", minWidth: 13, maxWidth: 16, align: "center" },
+  { key: "storeSize", header: "Store Size", minWidth: 12, maxWidth: 15, align: "center" },
+  { key: "status", header: "Status", minWidth: 18, maxWidth: 22, align: "center" },
   { key: "score", header: "SEO Score", minWidth: 12, maxWidth: 14, align: "center" },
   { key: "critical", header: "Critical Issues", minWidth: 14, maxWidth: 16, align: "center" },
-  { key: "issues", header: "All SEO Findings", minWidth: 38, maxWidth: 56, align: "left", wrap: true },
+  { key: "issues", header: "All SEO Findings", minWidth: 42, maxWidth: 64, align: "left", wrap: true },
   { key: "crawlability", header: "Crawlability", minWidth: 13, maxWidth: 15, align: "center" },
   { key: "onPageSeo", header: "On-Page SEO", minWidth: 13, maxWidth: 15, align: "center" },
   { key: "technical", header: "Technical", minWidth: 12, maxWidth: 14, align: "center" },
@@ -87,6 +89,86 @@ export const EXPORT_COLUMNS: Array<{
   { key: "domainRank", header: "Domain Rank", minWidth: 13, maxWidth: 16, align: "right" },
   { key: "spamScore", header: "Spam Score", minWidth: 12, maxWidth: 15, align: "right" },
 ];
+
+const SIMPLE_EMAIL_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,10}$/i;
+const BAD_EMAIL_SUFFIX_RE = /\.(com|org|net|edu|gov)(press|media|shop|store|care|help|info|news|team|all|for|careers?|jobs?|legal|privacy|support|sales|contact|email)$/i;
+
+export function splitCleanEmails(raw?: string): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const clean = part.trim().toLowerCase();
+    if (!clean || !SIMPLE_EMAIL_RE.test(clean)) continue;
+    if (BAD_EMAIL_SUFFIX_RE.test(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function phoneDedupeKey(raw: string): string {
+  const digits = raw.replace(/\(0\)/g, "").replace(/\D/g, "");
+  if (digits.startsWith("44") && digits.length >= 11) return digits.slice(2);
+  if (digits.startsWith("0") && digits.length >= 10) return digits.slice(1);
+  if (digits.startsWith("1") && digits.length === 11) return digits.slice(1);
+  return digits;
+}
+
+export function splitCleanPhones(raw?: string): string[] {
+  if (!raw) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,;\n]+/)) {
+    const clean = part.trim();
+    if (!clean || clean.includes("@")) continue;
+    const digits = clean.replace(/\D/g, "");
+    if (digits.length < 7 || digits.length > 15) continue;
+    const key = phoneDedupeKey(clean);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export function countEmails(leads: Pick<Lead, "email">[]): number {
+  return leads.reduce((sum, l) => sum + splitCleanEmails(l.email).length, 0);
+}
+
+export function countPhones(leads: Pick<Lead, "phone">[]): number {
+  return leads.reduce((sum, l) => sum + splitCleanPhones(l.phone).length, 0);
+}
+
+export function countSocials(leads: Pick<Lead, "social" | "socialLinks">[]): number {
+  return leads.filter((l) => {
+    const cols = splitSocialColumns(l.social, l.socialLinks);
+    return Boolean(cols.all);
+  }).length;
+}
+
+export function formatStoreSize(size?: Lead["storeSize"]): string {
+  if (size === "small") return "Small";
+  if (size === "mid") return "Mid";
+  if (size === "large") return "Large";
+  return "";
+}
+
+export function filterAuditedLeads(
+  leads: Lead[],
+  includeFailed = false,
+): { leads: Lead[]; auditedCount: number; excludedFailedCount: number } {
+  const audited = leads.filter((l) => l.score !== null && typeof l.score === "number");
+  const excludedFailedCount = leads.length - audited.length;
+  return {
+    leads: includeFailed ? leads : audited,
+    auditedCount: audited.length,
+    excludedFailedCount: includeFailed ? 0 : excludedFailedCount,
+  };
+}
 
 export function sanitizeCsvCell(value: unknown): string {
   const str = String(value ?? "");
@@ -176,22 +258,30 @@ export function splitSocialColumns(
   };
 }
 
-export function buildExportRows(leads: Lead[]): ExportRowData[] {
-  return leads.map((l, idx) => {
+export function buildExportRows(leads: Lead[], includeFailed = false): ExportRowData[] {
+  const { leads: selected } = filterAuditedLeads(leads, includeFailed);
+  return selected.map((l, idx) => {
     const socials = splitSocialColumns(l.social, l.socialLinks);
+    const isAudited = l.score !== null && typeof l.score === "number";
+    const statusLabel = !isAudited
+      ? "Failed (Not audited)"
+      : l.status
+        ? l.status[0].toUpperCase() + l.status.slice(1)
+        : "Audited";
+    const findingLines =
+      l.findings && l.findings.length > 0
+        ? l.findings.map(
+            (f) => `[${f.category}] ${f.title} (${f.url} | ${f.measured}, target: ${f.threshold})`,
+          )
+        : l.issues || [];
+
     return {
       index: idx + 1,
       businessName: l.name || l.domain,
       website: formatWebsiteUrl(l),
       domain: l.domain,
-      email: (l.email || "")
-        .split(/,\s*/)
-        .filter(Boolean)
-        .join("\n"),
-      phone: (l.phone || "")
-        .split(/,\s*/)
-        .filter(Boolean)
-        .join("\n"),
+      email: splitCleanEmails(l.email).join("\n"),
+      phone: splitCleanPhones(l.phone).join("\n"),
       instagram: socials.instagram,
       facebook: socials.facebook,
       linkedin: socials.linkedin,
@@ -203,10 +293,11 @@ export function buildExportRows(leads: Lead[]): ExportRowData[] {
       country: country(l.country),
       niche: l.niche || "",
       platform: l.platform || "N/A",
-      status: l.status ? l.status[0].toUpperCase() + l.status.slice(1) : "Unknown",
-      score: l.score,
-      critical: l.critical ?? 0,
-      issues: (l.issues || []).join("\n"),
+      storeSize: formatStoreSize(l.storeSize) || "Mid",
+      status: statusLabel,
+      score: isAudited ? l.score : null,
+      critical: isAudited ? l.critical ?? 0 : 0,
+      issues: isAudited ? findingLines.join("\n") : "Audit failed or blocked",
       crawlability: l.categories?.Crawlability ?? null,
       onPageSeo: l.categories?.["On-page SEO"] ?? null,
       technical: l.categories?.Technical ?? null,
@@ -270,10 +361,10 @@ export function estimateRowHeight(row: ExportRowData): number {
   for (const val of candidates) {
     if (!val) continue;
     const explicitLines = val.split("\n").length;
-    const wrappedLines = Math.ceil(val.length / 42);
-    maxLines = Math.max(maxLines, explicitLines, Math.min(wrappedLines, 6));
+    const wrappedLines = Math.ceil(val.length / 48);
+    maxLines = Math.max(maxLines, explicitLines, Math.min(wrappedLines, 8));
   }
-  return Math.max(24, Math.min(120, maxLines * 15 + 10));
+  return Math.max(24, Math.min(150, maxLines * 15 + 10));
 }
 
 export function buildCsvContent(rows: ExportRowData[]): string {

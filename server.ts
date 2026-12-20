@@ -212,7 +212,12 @@ async function startServer() {
     const fail = (message: string) => res.status(400).json({ error: message });
 
     if (b.action === "start") {
-      const { query, target, region, threshold, paid } = b;
+      const { query, target, region, threshold, paid, storeSize } = b;
+      const validSizes = ["small-mid", "small", "all"];
+      const resolvedStoreSize =
+        typeof storeSize === "string" && validSizes.includes(storeSize)
+          ? (storeSize as "small-mid" | "small" | "all")
+          : "small-mid";
       if (
         typeof region !== "string" ||
         !regions.includes(region) ||
@@ -248,6 +253,7 @@ async function startServer() {
         target,
         threshold,
         paid,
+        storeSize: resolvedStoreSize,
         status: "Discovering",
         progress: {
           audited: 0,
@@ -433,6 +439,12 @@ async function startServer() {
     const distPath = path.resolve(__dirname, "dist");
     if (fs.existsSync(distPath)) {
       app.use(express.static(distPath));
+      app.get("/report/:id", (req, res) => {
+        const id = req.params.id;
+        const exists = /^[a-f0-9-]{36}$/.test(id) && Boolean(store.getReport(id));
+        if (!exists) res.status(404);
+        res.sendFile(path.join(distPath, "index.html"));
+      });
       app.get("*", (_req, res) => {
         res.sendFile(path.join(distPath, "index.html"));
       });

@@ -5,10 +5,16 @@ import {
   cleanPhone,
   classifySocialUrl,
   ensureHttpsUrl,
+  estimateStoreSize,
   extractContactsFromPages,
+  getRootDomain,
+  hasEcommerceSignals,
+  hasStrongCartSignals,
+  isLikelyServiceOnly,
   isValidDomain,
   normalizeDomain,
 } from "./crawl-utils";
+import { countRealH1Tags } from "./crawl";
 
 test("normalizeDomain strips protocol, www, path, query, and port", () => {
   assert.equal(normalizeDomain("https://www.Example.COM:8080/shop?a=1#top"), "example.com");
@@ -72,7 +78,7 @@ test("extractContactsFromPages extracts anchor links, JSON-LD, and visible email
       </body>
     </html>
   `;
-  const result = extractContactsFromPages([html]);
+  const result = extractContactsFromPages([html], "acme-store.co");
   assert.deepEqual(result.emails.sort(), [
     "hello@acme-store.co",
     "press@acme-store.co",
@@ -99,7 +105,6 @@ test("cleanEmail blocks placeholder, SaaS noise, asset patterns and strips escap
 });
 
 test("extractContactsFromPages decodes Cloudflare data-cfemail and ranks own-domain outreach emails first", () => {
-  // Encode "hello@acme-skin.co.uk" with XOR key 0x3a
   const key = 0x3a;
   const target = "hello@acme-skin.co.uk";
   const cfHex =
@@ -123,4 +128,76 @@ test("extractContactsFromPages decodes Cloudflare data-cfemail and ranks own-dom
   assert.equal(result.emails.includes("logo@2x.png"), false);
   assert.ok(result.emails.indexOf("hello@acme-skin.co.uk") < result.emails.indexOf("privacy@acme-skin.co.uk"));
   assert.ok(result.emails.indexOf("privacy@acme-skin.co.uk") < result.emails.indexOf("agency@other-domain.net"));
+});
+
+test("QA regressions: blocks glued DOM emails, splits phone+email, prefers info/support over press/brand", () => {
+  assert.equal(cleanEmail("support@gymshark.com.for", "gymshark.com"), null);
+  assert.equal(cleanEmail("press@glossier.comcareers", "glossier.com"), null);
+  assert.equal(cleanEmail("brand@glossier.compress", "glossier.com"), null);
+
+  const html = `
+    <html>
+      <body>
+        <div><span>718-366-3540</span><span>info@honeycosmetic.com</span><span>All rights reserved</span></div>
+        <p>Press: press@honeycosmetic.com</p>
+        <p>Brand: brand@honeycosmetic.com</p>
+        <p>Careers: careers@honeycosmetic.com</p>
+        <p>Broken: <span>support@honeycosmetic.com</span><span>.for</span></p>
+        <p>Broken2: brand@honeycosmetic.compress</p>
+      </body>
+    </html>
+  `;
+  const result = extractContactsFromPages([html], "honeycosmetic.com");
+  assert.equal(result.emails[0], "info@honeycosmetic.com");
+  assert.equal(result.emails.includes("careers@honeycosmetic.com"), false);
+  assert.equal(result.emails.some((e) => e.includes(".com.for") || e.includes(".compress") || e.includes("718-366")), false);
+  assert.ok(result.emails.indexOf("info@honeycosmetic.com") < result.emails.indexOf("press@honeycosmetic.com"));
+  assert.ok(result.emails.indexOf("support@honeycosmetic.com") < result.emails.indexOf("brand@honeycosmetic.com"));
+  assert.deepEqual(result.phones, ["718-366-3540"]);
+});
+
+test("QA regressions: getRootDomain deduplicates subdomains and handles ccTLDs", () => {
+  assert.equal(getRootDomain("stores.maccosmetics.com"), "maccosmetics.com");
+  assert.equal(getRootDomain("uk.gymshark.com"), "gymshark.com");
+  assert.equal(getRootDomain("www.shop.brand.co.uk"), "brand.co.uk");
+  assert.equal(estimateStoreSize("gymshark.com"), "large");
+});
+
+test("QA regressions: storefront verification rejects service-only med spas", () => {
+  const medSpaHtml = `
+    <html><body>
+      <h1>Nursie Med Spa</h1>
+      <p>Book your appointment today for Botox, dermal fillers, IV therapy, and facials.</p>
+      <a href="/book-appointment">Book Now</a>
+    </body></html>
+  `;
+  const medSpaStrong = hasStrongCartSignals(medSpaHtml);
+  const medSpaOk = hasEcommerceSignals(medSpaHtml, "https://nursie.example/") &&
+    !isLikelyServiceOnly("Book your appointment today for Botox, dermal fillers, IV therapy, and facials.", medSpaStrong);
+  assert.equal(medSpaOk, false);
+
+  const shopHtml = `
+    <html><body>
+      <h1>Kora Clothing</h1>
+      <a href="/collections/hoodies">Hoodies</a>
+      <a href="/products/fleece">Fleece £65</a>
+      <button>Add to cart</button>
+      <a href="/cart">Cart</a>
+    </body></html>
+  `;
+  const shopStrong = hasStrongCartSignals(shopHtml);
+  assert.equal(hasEcommerceSignals(shopHtml, "https://kora.co.uk/") && !isLikelyServiceOnly("Hoodies Fleece £65 Add to cart", shopStrong), true);
+});
+
+test("QA regressions: countRealH1Tags detects real H1 while ignoring script/template tags", () => {
+  const html = `
+    <html>
+      <head><script>const x = "<h1>fake</h1>";</script></head>
+      <body>
+        <template><h1>hidden</h1></template>
+        <h1 class="hero-title">Workout Clothes &amp; Gym Clothes</h1>
+      </body>
+    </html>
+  `;
+  assert.equal(countRealH1Tags(html), 1);
 });

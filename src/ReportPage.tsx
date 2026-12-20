@@ -8,12 +8,16 @@ type ReportResponse = {
   data: Lead;
 };
 
+const UUID_RE = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
+
 export default function ReportPage({ id }: { id: string }) {
+  const validId = UUID_RE.test(id);
   const [report, setReport] = useState<ReportResponse | null>(null);
-  const [error, setError] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(validId ? "" : "Invalid report ID. This report does not exist.");
+  const [loading, setLoading] = useState(validId);
 
   useEffect(() => {
+    if (!validId) return;
     let active = true;
     fetch(`/api/report/${encodeURIComponent(id)}`, { cache: "no-store" })
       .then(async (res) => {
@@ -33,7 +37,7 @@ export default function ReportPage({ id }: { id: string }) {
     return () => {
       active = false;
     };
-  }, [id]);
+  }, [id, validId]);
 
   if (loading) {
     return (
@@ -45,7 +49,7 @@ export default function ReportPage({ id }: { id: string }) {
           </a>
         </header>
         <p style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <LoaderCircle size={16} /> Loading audit report…
+          <LoaderCircle size={16} className="spin" /> Loading audit report...
         </p>
       </main>
     );
@@ -53,15 +57,21 @@ export default function ReportPage({ id }: { id: string }) {
 
   if (error || !report) {
     return (
-      <main className="report">
+      <main className="report report-404">
         <header>
           <b>Leadscope</b>
           <a href="/">
             <ArrowLeft size={14} /> Back to explorer
           </a>
         </header>
-        <h1>Report unavailable</h1>
+        <p className="report-code">404</p>
+        <h1>Report not found</h1>
         <p>{error || "This report may have been revoked or does not exist."}</p>
+        <div className="row" style={{ justifyContent: "flex-start", marginTop: 18 }}>
+          <a className="report-cta" href="/">
+            <ArrowLeft size={14} /> Return to Lead explorer
+          </a>
+        </div>
       </main>
     );
   }
@@ -88,8 +98,22 @@ export default function ReportPage({ id }: { id: string }) {
         {l.domain} · {country(l.country)} · {l.platform}
       </p>
       <h2>SEO health · {l.score ?? "N/A"}/100</h2>
-      <h3>Findings ({l.issues.length})</h3>
-      {l.issues.length ? (
+      <h3>Findings ({l.findings?.length ?? l.issues.length})</h3>
+      {l.findings && l.findings.length > 0 ? (
+        l.findings.map((f, idx) => (
+          <div className="finding-card" key={`${f.title}-${idx}`}>
+            <div className="finding-head">
+              <b>{f.title}</b>
+              <span className={`f-sev sev-${f.severity}`}>{f.category}</span>
+            </div>
+            <div className="finding-meta">
+              <span>{f.url}</span>
+              <span>Measured: {f.measured}</span>
+              <span>Target: {f.threshold}</span>
+            </div>
+          </div>
+        ))
+      ) : l.issues.length ? (
         l.issues.map((i) => <div key={i}>{i}</div>)
       ) : (
         <div>No issues detected.</div>

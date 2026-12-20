@@ -5,6 +5,7 @@ import {
   computeExportSummary,
   estimateRowHeight,
   EXPORT_COLUMNS,
+  filterAuditedLeads,
   type ExportRowData,
 } from "@/utils/export-utils";
 
@@ -75,8 +76,13 @@ export async function download(
   leads: Lead[],
   xlsx: boolean,
   label = "Lead Report",
-) {
-  const rows = buildExportRows(leads);
+  includeFailed = false,
+): Promise<{ exportedCount: number; excludedFailedCount: number }> {
+  const { leads: targetLeads, excludedFailedCount } = filterAuditedLeads(
+    leads,
+    includeFailed,
+  );
+  const rows = buildExportRows(targetLeads, includeFailed);
   const stamp = new Date().toISOString().slice(0, 10);
   const safeSlug = label
     .toLowerCase()
@@ -90,7 +96,7 @@ export async function download(
       type: "text/csv;charset=utf-8",
     });
     triggerDownload(blob, `${filenameBase}.csv`);
-    return;
+    return { exportedCount: rows.length, excludedFailedCount };
   }
 
   const ExcelJS = await import("exceljs");
@@ -134,8 +140,12 @@ export async function download(
     dateStyle: "medium",
     timeStyle: "short",
   });
-  const hasSample = leads.some((l) => l.domain.endsWith(".example"));
-  subtitleCell.value = `${label}  •  ${summary.total} Businesses  •  Generated ${formattedDate}${
+  const hasSample = targetLeads.some((l) => l.domain.endsWith(".example"));
+  const failedNote =
+    excludedFailedCount > 0
+      ? `  •  ${excludedFailedCount} failed row${excludedFailedCount === 1 ? "" : "s"} excluded`
+      : "";
+  subtitleCell.value = `${label}  •  ${summary.total} ${summary.total === 1 ? "Business" : "Businesses"}  •  Generated ${formattedDate}${failedNote}${
     hasSample ? "  •  Includes illustrative .example sample data" : ""
   }`;
   subtitleCell.font = { name: "Calibri", size: 10, italic: true, color: { argb: "FFD1D8E6" } };
@@ -275,7 +285,7 @@ export async function download(
           underline: true,
         };
       } else if (rawVal === null || rawVal === undefined || rawVal === "") {
-        cell.value = "—";
+        cell.value = "-";
         cell.font = { name: "Calibri", size: 9.5, color: { argb: "FF9AA5B4" } };
       } else {
         cell.value = rawVal;
@@ -305,7 +315,9 @@ export async function download(
 
       // Conditional styling for Status badge
       if (col.key === "status") {
-        const st = statusStyle(rowData.status);
+        const st = rowData.status.startsWith("Failed")
+          ? { bg: PALETTE.redBg, fg: PALETTE.redText }
+          : statusStyle(rowData.status);
         cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: st.bg } };
         cell.font = { name: "Calibri", size: 9, bold: true, color: { argb: st.fg } };
       }
@@ -520,6 +532,7 @@ export async function download(
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
   });
   triggerDownload(blob, `${filenameBase}.xlsx`);
+  return { exportedCount: rows.length, excludedFailedCount };
 }
 
 function triggerDownload(blob: Blob, filename: string) {

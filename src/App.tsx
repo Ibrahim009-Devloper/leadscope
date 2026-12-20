@@ -53,7 +53,14 @@ import {
 } from "@/model";
 import { Cards, SymbolMark, Brand, Place, Platform, Score } from "./visuals";
 import { download } from "./export";
-import { formatWebsiteUrl, splitSocialColumns } from "@/utils/export-utils";
+import {
+  filterAuditedLeads,
+  formatStoreSize,
+  formatWebsiteUrl,
+  splitCleanEmails,
+  splitCleanPhones,
+  splitSocialColumns,
+} from "@/utils/export-utils";
 import ReportPage from "./ReportPage";
 
 type State = {
@@ -115,6 +122,8 @@ function LeadscopeWorkspace() {
   const [test, A] = useState("");
   const [paid, Y] = useState(false);
   const [target, N] = useState("25");
+  const [storeSizePref, setStoreSizePref] = useState<"small-mid" | "small" | "all">("small-mid");
+  const [healthInfo, setHealthInfo] = useState<{ status: string; timestamp?: string } | null>(null);
   const [proxies, setProxies] = useState<PublicProxy[]>([]);
   const [proxyInput, setProxyInput] = useState("");
   const [proxyBusy, setProxyBusy] = useState(false);
@@ -293,15 +302,48 @@ function LeadscopeWorkspace() {
     U("");
   }
 
-  async function handleExport(leads: Lead[], xlsx: boolean, label: string) {
+  async function openSystemStatus() {
+    open("System status");
+    setHealthInfo(null);
+    try {
+      const res = await fetch("/api/health", { cache: "no-store" });
+      const data = await res.json();
+      if (res.ok) {
+        setHealthInfo({
+          status: data.status === "ok" ? "Online" : String(data.status || "Unknown"),
+          timestamp: data.timestamp,
+        });
+      } else {
+        setHealthInfo({ status: "Degraded" });
+      }
+    } catch {
+      setHealthInfo({ status: "Unreachable" });
+    }
+  }
+
+  async function handleExport(
+    leads: Lead[],
+    xlsx: boolean,
+    label: string,
+    includeFailed = false,
+  ) {
     if (!leads.length || exporting) return;
     setExporting(true);
     try {
-      await download(leads, xlsx, label);
+      const { exportedCount, excludedFailedCount } = await download(
+        leads,
+        xlsx,
+        label,
+        includeFailed,
+      );
+      const excludedSuffix =
+        excludedFailedCount > 0
+          ? `, ${excludedFailedCount} failed excluded`
+          : "";
       T(
         xlsx
-          ? `Excel report downloaded (${leads.length} lead${leads.length === 1 ? "" : "s"})`
-          : `CSV exported (${leads.length} lead${leads.length === 1 ? "" : "s"})`,
+          ? `Excel report downloaded (${exportedCount} audited lead${exportedCount === 1 ? "" : "s"}${excludedSuffix})`
+          : `CSV exported (${exportedCount} audited lead${exportedCount === 1 ? "" : "s"}${excludedSuffix})`,
       );
     } catch {
       E("Export failed. Please try again.");
@@ -340,7 +382,7 @@ function LeadscopeWorkspace() {
       if (action === "start") {
         setActivityOpen(true);
         go(0, data.id);
-        T("Scraping started — 10 parallel workers active");
+        T("Scraping started: 10 parallel workers active");
       } else if (action === "save") {
         T(wasSaved ? "Removed from saved leads" : "Lead saved");
       } else {
@@ -414,17 +456,23 @@ function LeadscopeWorkspace() {
     return Math.max(0, Math.floor((endMs - startMs) / 1000));
   })();
   const elapsedLabel = `${String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:${String(elapsedSec % 60).padStart(2, "0")}`;
+  const auditedBase = base.filter((l) => l.score !== null && typeof l.score === "number");
   const liveEmails =
-    p.emailsFound ?? base.filter((l) => Boolean(l.email?.trim())).length;
+    p.emailsFound !== undefined
+      ? p.emailsFound
+      : auditedBase.filter((l) => splitCleanEmails(l.email).length > 0).length;
   const livePhones =
-    p.phonesFound ?? base.filter((l) => Boolean(l.phone?.trim())).length;
+    p.phonesFound !== undefined
+      ? p.phonesFound
+      : auditedBase.filter((l) => splitCleanPhones(l.phone).length > 0).length;
   const liveSocials =
-    p.socialsFound ??
-    base.filter(
-      (l) => Boolean(l.social?.trim()) || Object.values(l.socialLinks || {}).some(Boolean),
-    ).length;
+    p.socialsFound !== undefined
+      ? p.socialsFound
+      : auditedBase.filter((l) => Boolean(splitSocialColumns(l.social, l.socialLinks).all)).length;
   const livePages =
-    p.pagesScanned ?? base.reduce((acc, l) => acc + (l.pages?.length || 0), 0);
+    p.pagesScanned !== undefined
+      ? p.pagesScanned
+      : base.reduce((acc, l) => acc + (l.pages?.length || 0), 0);
   const progressMax = Math.max(current.target, p.discovered || 0, 1);
   const progressVal =
     current.status === "Discovering"
@@ -466,6 +514,7 @@ function LeadscopeWorkspace() {
   const exportList = selected.length
     ? filtered.filter((l) => selected.includes(l.domain))
     : filtered;
+  const exportMeta = filterAuditedLeads(exportList, false);
   const exportLabel =
     view === 2
       ? "Saved Leads"
@@ -591,13 +640,18 @@ function LeadscopeWorkspace() {
           </button>
         </div>
         <button className="profile" onClick={() => open("Your workspace")}>
-          <span>AM</span>
+          <span>G</span>
           <div>
-            <b>Alex Morgan</b>
-            <small>Personal workspace</small>
+            <b>Guest</b>
+            <small>Local workspace</small>
           </div>
           <ChevronRight size={15} />
         </button>
+        <div className="legal-links">
+          <button type="button" onClick={() => open("Terms of use")}>Terms</button>
+          <span>·</span>
+          <button type="button" onClick={() => open("Privacy notice")}>Privacy</button>
+        </div>
       </aside>
       <div className="work">
         <header>
@@ -628,10 +682,8 @@ function LeadscopeWorkspace() {
           )}
           <button
             className={"status" + (running ? " live" : "")}
-            onClick={() => {
-              if (running && state.jobs[0]) go(0, state.jobs[0].id);
-              else go(1);
-            }}
+            onClick={() => void openSystemStatus()}
+            title="View system status"
           >
             <em />
             {running ? "Scraping live · 10 workers" : "System online"}
@@ -680,9 +732,9 @@ function LeadscopeWorkspace() {
               <p className="job-sub">
                 {isJobRunning
                   ? current.status === "Discovering"
-                    ? "Searching business directories and preparing 10 parallel workers..."
+                    ? "Searching Common Crawl index and preparing 10 parallel workers..."
                     : `Crawling homepage, contact, about & support pages across 10 workers · ${p.audited} of ${p.discovered || current.target} audited`
-                  : `${p.qualified} of ${current.target} qualified · ${p.audited} audited · ${liveEmails} emails · ${livePhones} phones · ${liveSocials} with socials`}
+                  : `${p.qualified} of ${current.target} qualified · ${p.audited} audited · ${liveEmails} with email · ${livePhones} with phone · ${liveSocials} with socials`}
               </p>
               <div className="job-bar" role="progressbar" aria-valuenow={progressVal} aria-valuemax={progressMax}>
                 <div
@@ -694,9 +746,9 @@ function LeadscopeWorkspace() {
                 <div><span>Discovered</span><b>{p.discovered}</b></div>
                 <div><span>Audited</span><b>{p.audited}</b></div>
                 <div><span>Scraped</span><b>{p.scraped}</b></div>
-                <div><span>Emails</span><b>{liveEmails}</b></div>
-                <div><span>Phones</span><b>{livePhones}</b></div>
-                <div><span>Socials</span><b>{liveSocials}</b></div>
+                <div><span>With email</span><b>{liveEmails}</b></div>
+                <div><span>With phone</span><b>{livePhones}</b></div>
+                <div><span>With socials</span><b>{liveSocials}</b></div>
                 <div><span>Pages</span><b>{livePages}</b></div>
                 <div><span>Failed</span><b>{p.failed}</b></div>
               </div>
@@ -777,7 +829,7 @@ function LeadscopeWorkspace() {
                 </div>
               )}
               <small className="job-credit">
-                Discovery © OpenStreetMap contributors · Multi-page contact & OpenSEO analysis
+                Discovery via {p.source || "Common Crawl"} · Multi-page contact & OpenSEO analysis
               </small>
             </section>
           )}
@@ -817,15 +869,17 @@ function LeadscopeWorkspace() {
                 )}
                 <button
                   className="xlsx-btn"
-                  disabled={!filtered.length || exporting}
-                  onClick={() => void handleExport(exportList, true, exportLabel)}
+                  disabled={!exportMeta.auditedCount || exporting}
+                  onClick={() => void handleExport(exportList, true, exportLabel, false)}
                 >
                   {exporting ? (
                     <LoaderCircle size={15} className="spin" />
                   ) : (
                     <FileSpreadsheet size={16} />
                   )}
-                  Download XLSX
+                  {exportMeta.excludedFailedCount > 0
+                    ? `Download XLSX (${exportMeta.auditedCount})`
+                    : "Download XLSX"}
                 </button>
                 <div className="drop">
                   <button
@@ -839,23 +893,47 @@ function LeadscopeWorkspace() {
                   {menu === "export" && (
                     <div className="options end">
                       <button
+                        disabled={!exportMeta.auditedCount}
                         onClick={() => {
                           U("");
-                          void handleExport(exportList, true, exportLabel);
+                          void handleExport(exportList, true, exportLabel, false);
                         }}
                       >
                         <FileSpreadsheet size={15} />
-                        Excel Report (.xlsx)
+                        Audited leads (.xlsx)
                       </button>
                       <button
+                        disabled={!exportMeta.auditedCount}
                         onClick={() => {
                           U("");
-                          void handleExport(exportList, false, exportLabel);
+                          void handleExport(exportList, false, exportLabel, false);
                         }}
                       >
                         <Download size={15} />
-                        CSV Spreadsheet (.csv)
+                        Audited leads (.csv)
                       </button>
+                      {exportMeta.excludedFailedCount > 0 && (
+                        <>
+                          <button
+                            onClick={() => {
+                              U("");
+                              void handleExport(exportList, true, exportLabel, true);
+                            }}
+                          >
+                            <FileSpreadsheet size={15} />
+                            Include {exportMeta.excludedFailedCount} failed (.xlsx)
+                          </button>
+                          <button
+                            onClick={() => {
+                              U("");
+                              void handleExport(exportList, false, exportLabel, true);
+                            }}
+                          >
+                            <Download size={15} />
+                            Include {exportMeta.excludedFailedCount} failed (.csv)
+                          </button>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
@@ -984,7 +1062,14 @@ function LeadscopeWorkspace() {
                             <Brand l={l} />
                             <span>
                               <b>{l.name}</b>
-                              <small>{l.domain}</small>
+                              <small>
+                                {l.domain}
+                                {l.storeSize && formatStoreSize(l.storeSize) ? (
+                                  <span className={`size-badge size-${l.storeSize}`}>
+                                    {formatStoreSize(l.storeSize)}
+                                  </span>
+                                ) : null}
+                              </small>
                             </span>
                           </button>
                         </td>
@@ -1251,8 +1336,8 @@ function LeadscopeWorkspace() {
                                 <small className="px-err">{px.lastError}</small>
                               )}
                             </td>
-                            <td className="mono">{px.outboundIp || "—"}</td>
-                            <td>{px.latencyMs != null ? `${px.latencyMs} ms` : "—"}</td>
+                            <td className="mono">{px.outboundIp || "-"}</td>
+                            <td>{px.latencyMs != null ? `${px.latencyMs} ms` : "-"}</td>
                             <td>
                               {px.assignedWorker !== null ? (
                                 <span className="worker-tag">W{px.assignedWorker}</span>
@@ -1420,11 +1505,12 @@ function LeadscopeWorkspace() {
                     ...data,
                     target: +target,
                     threshold: +data.threshold,
+                    storeSize: storeSizePref,
                     paid,
                   });
                 }}
               >
-                <p>Find businesses in Europe and North America.</p>
+                <p>Discover e-commerce stores via Common Crawl and audit SEO health.</p>
                 <label>
                   Business niche or keyword
                   <input
@@ -1433,7 +1519,7 @@ function LeadscopeWorkspace() {
                     minLength={2}
                     maxLength={80}
                     autoFocus
-                    placeholder="e.g. Shopify skincare stores"
+                    placeholder="e.g. Shopify clothing stores"
                   />
                 </label>
                 <label>
@@ -1442,6 +1528,20 @@ function LeadscopeWorkspace() {
                     {regions.map((r) => (
                       <option key={r}>{r}</option>
                     ))}
+                  </select>
+                </label>
+                <label>
+                  Store size preference
+                  <select
+                    name="storeSize"
+                    value={storeSizePref}
+                    onChange={(e) =>
+                      setStoreSizePref(e.target.value as "small-mid" | "small" | "all")
+                    }
+                  >
+                    <option value="small-mid">Prefer small & mid stores (recommended)</option>
+                    <option value="small">Small stores only</option>
+                    <option value="all">All store sizes (include big brands)</option>
                   </select>
                 </label>
                 <div className="row">
@@ -1528,17 +1628,37 @@ function LeadscopeWorkspace() {
                 <div className="row">
                   <Place code={lead.country} />
                   <Platform name={lead.platform} />
+                  {lead.storeSize && formatStoreSize(lead.storeSize) ? (
+                    <span className={`size-badge size-${lead.storeSize}`}>
+                      {formatStoreSize(lead.storeSize)} store
+                    </span>
+                  ) : null}
                 </div>
                 <h3>
                   {lead.score === null
                     ? "Audit unavailable"
-                    : `SEO findings · ${lead.critical} critical`}
+                    : `SEO findings · ${lead.critical} critical (${lead.findings?.length ?? lead.issues.length} total)`}
                 </h3>
-                {lead.issues.map((x, i) => (
-                  <div className="finding" key={i}>
-                    {x}
-                  </div>
-                ))}
+                {lead.findings && lead.findings.length > 0 ? (
+                  lead.findings.map((f, i) => (
+                    <div className="finding-card" key={`${f.title}-${i}`}>
+                      <div className="finding-head">
+                        <b>{f.title}</b>
+                        <span className={`f-sev sev-${f.severity}`}>{f.category}</span>
+                      </div>
+                      <div className="finding-meta">
+                        <span className="finding-url">{f.url}</span>
+                        <span>Measured: {f.measured} · Target: {f.threshold}</span>
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  lead.issues.map((x, i) => (
+                    <div className="finding" key={i}>
+                      {x}
+                    </div>
+                  ))
+                )}
                 {Object.entries(lead.categories || {}).map(([k, v]) => (
                   <div className="pair" key={k}>
                     {k}
@@ -1559,9 +1679,9 @@ function LeadscopeWorkspace() {
                   </div>
                   <div className="contact-item">
                     <Mail size={15} />
-                    {lead.email ? (
-                      <a href={`mailto:${lead.email.split(",")[0].trim()}`}>
-                        {lead.email}
+                    {splitCleanEmails(lead.email).length > 0 ? (
+                      <a href={`mailto:${splitCleanEmails(lead.email)[0]}`}>
+                        {splitCleanEmails(lead.email).join(", ")}
                       </a>
                     ) : (
                       <span>Email N/A</span>
@@ -1569,9 +1689,9 @@ function LeadscopeWorkspace() {
                   </div>
                   <div className="contact-item">
                     <Phone size={15} />
-                    {lead.phone ? (
-                      <a href={`tel:${lead.phone.split(",")[0].trim()}`}>
-                        {lead.phone}
+                    {splitCleanPhones(lead.phone).length > 0 ? (
+                      <a href={`tel:${splitCleanPhones(lead.phone)[0]}`}>
+                        {splitCleanPhones(lead.phone).join(", ")}
                       </a>
                     ) : (
                       <span>Phone N/A</span>
@@ -1737,15 +1857,16 @@ function LeadscopeWorkspace() {
               <>
                 <h3>Discovery</h3>
                 <p>
-                  Lead discovery uses OpenStreetMap contributors’ data across
-                  multiple Overpass mirrors, with Common Crawl path checks for
-                  store searches and a local business directory fallback.
+                  E-commerce store discovery is powered by Common Crawl index
+                  data combined with verified storefront checks (cart, checkout,
+                  product, and collection signals) to filter out service-only
+                  sites and deduplicate by root domain.
                 </p>
                 <h3>SEO health</h3>
                 <p>
-                  OpenSEO page checks inform the health score. Unavailable
-                  measurements are excluded. Unverified matches appear under
-                  Uncertain.
+                  Homepage SEO checks report mutually exclusive findings with
+                  exact URL, measured value, and target threshold aligned with
+                  category sub-scores. Unavailable measurements are excluded.
                 </p>
                 <h3>Outreach</h3>
                 <p>
@@ -1759,13 +1880,83 @@ function LeadscopeWorkspace() {
             )}
             {modal === "Your workspace" && (
               <>
-                <h3>Alex Morgan · Personal workspace</h3>
+                <h3>Guest · Local workspace</h3>
                 <p>
-                  Your search history, saved leads and API settings are linked
-                  to this browser. Clearing cookies will disconnect this
-                  workspace.
+                  Your search history, saved leads, and API settings are scoped
+                  to this browser workspace. Clearing cookies disconnects this
+                  session.
                 </p>
                 <button onClick={() => go(1)}>Search history</button>
+              </>
+            )}
+            {modal === "System status" && (
+              <>
+                <div className="status-grid">
+                  <div className="status-tile">
+                    <span>API status</span>
+                    <b>{healthInfo ? healthInfo.status : "Checking..."}</b>
+                  </div>
+                  <div className="status-tile">
+                    <span>Worker pool</span>
+                    <b>{running ? `${activeWorkersCount}/${WORKER_TARGET} active` : `${WORKER_TARGET} ready`}</b>
+                  </div>
+                  <div className="status-tile">
+                    <span>Discovery source</span>
+                    <b>Common Crawl</b>
+                  </div>
+                  <div className="status-tile">
+                    <span>Proxy pool</span>
+                    <b>{readyProxiesCount} ready</b>
+                  </div>
+                </div>
+                <p>
+                  {running
+                    ? "A discovery and SEO audit job is currently running across parallel workers."
+                    : "All services are idle and ready for your next e-commerce SEO search."}
+                </p>
+                {healthInfo?.timestamp && (
+                  <small>Last checked: {new Date(healthInfo.timestamp).toLocaleString()}</small>
+                )}
+                <div className="actions">
+                  <button onClick={() => go(3)}>Manage proxies</button>
+                  <button
+                    className="primary"
+                    onClick={() => (running && state.jobs[0] ? go(0, state.jobs[0].id) : M(""))}
+                  >
+                    {running ? "View active job" : "Close"}
+                  </button>
+                </div>
+              </>
+            )}
+            {modal === "Terms of use" && (
+              <>
+                <p>
+                  Leadscope analyzes publicly accessible e-commerce websites
+                  discovered via Common Crawl for SEO health auditing and
+                  contact research. You are responsible for complying with
+                  applicable outreach, anti-spam, and website terms laws in your
+                  jurisdiction.
+                </p>
+                <p>
+                  Audit results are provided as-is without warranty. Always
+                  verify findings and contact addresses before sending outreach.
+                </p>
+              </>
+            )}
+            {modal === "Privacy notice" && (
+              <>
+                <p>
+                  Guest workspaces are identified by an anonymous browser cookie
+                  to keep your search history, saved leads, and suppression list
+                  separated. Proxy credentials and optional API keys are
+                  encrypted server-side with AES-256-GCM and never returned in
+                  plaintext.
+                </p>
+                <p>
+                  No personal user profile is required. Leadscope only stores
+                  public business contact details extracted from audited store
+                  pages.
+                </p>
               </>
             )}
           </section>
@@ -1778,9 +1969,9 @@ function LeadscopeWorkspace() {
 
 export default function App() {
   const pathname = typeof window !== "undefined" ? window.location.pathname : "/";
-  const reportMatch = pathname.match(/^\/report\/([a-f0-9-]{36})\/?$/);
-  if (reportMatch) {
-    return <ReportPage id={reportMatch[1]} />;
+  if (pathname.startsWith("/report/")) {
+    const id = pathname.slice("/report/".length).replace(/\/+$/, "");
+    return <ReportPage id={id} />;
   }
   return <LeadscopeWorkspace />;
 }

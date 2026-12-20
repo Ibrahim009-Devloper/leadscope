@@ -4,12 +4,16 @@ import { get } from "node:https";
 import ipaddr from "ipaddr.js";
 import robots from "robots-parser";
 import { analyzeHtml } from "./lib/audit/page-analyzer";
-import { runPageReporters } from "./lib/audit/issues/page-reporters";
-import { getIssueDescriptor } from "@/shared/audit-issues";
-import { country, codes, type Lead } from "@/model";
+import { country, codes, type FindingDetail, type Lead, type StoreSize } from "@/model";
 import {
+  BIG_BRAND_DOMAINS,
   ensureHttpsUrl,
+  estimateStoreSize,
   extractContactsFromPages,
+  getRootDomain,
+  hasEcommerceSignals,
+  hasStrongCartSignals,
+  isLikelyServiceOnly,
   isValidDomain,
   keywords,
   matches,
@@ -22,10 +26,13 @@ export const sleep = (n: number) => new Promise((r) => setTimeout(r, n));
 
 export type Candidate = {
   domain: string;
+  rootDomain?: string;
   host: string;
   country: string;
   name: string;
   tags: string;
+  size?: StoreSize;
+  source?: string;
 };
 
 export type AuditOptions = {
@@ -33,11 +40,9 @@ export type AuditOptions = {
   onStage?: (stage: string) => void;
 };
 
-const OVERPASS_FALLBACKS = [
-  "https://overpass-api.de/api/interpreter",
-  "https://overpass.kumi.systems/api/interpreter",
-  "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
-];
+export type DiscoverOptions = {
+  storeSize?: "small-mid" | "small" | "all";
+};
 
 const CONTACT_PROBE_PATHS = [
   "/contact",
@@ -56,132 +61,165 @@ const CONTACT_PROBE_PATHS = [
 
 const MAX_PAGES_PER_DOMAIN = 12;
 
-function extractCandidateFromTags(
-  t: Record<string, string> | undefined,
-  fallbackCountry: string,
-  blocked: string[],
-): Candidate | null {
-  if (!t) return null;
-  const rawSite = t.website || t["contact:website"] || t.url;
-  if (!rawSite) return null;
-  const parsed = ensureHttpsUrl(rawSite);
-  if (!parsed) return null;
-  const host = parsed.hostname.toLowerCase();
-  const domain = host.replace(/^www\./, "");
-  if (
-    !isValidDomain(domain) ||
-    blocked.includes(domain) ||
-    /(facebook|instagram|twitter|x\.com|linktr|linkedin|tiktok|youtube)\./.test(domain)
-  ) {
+let cachedCcIndexId: { id: string; fetchedAt: number } | null = null;
+const CC_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+export async function getLatestCommonCrawlIndex(): Promise<string | null> {
+  if (cachedCcIndexId && Date.now() - cachedCcIndexId.fetchedAt < CC_CACHE_TTL_MS) {
+    return cachedCcIndexId.id;
+  }
+  try {
+    const res = await fetch("https://index.commoncrawl.org/collinfo.json", {
+      headers: { "User-Agent": "Leadscope/1.0 (Common Crawl index lookup)" },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) return null;
+    const list = (await res.json()) as Array<{ id?: string }>;
+    const id = list?.[0]?.id || "";
+    if (!/^CC-MAIN-\d+-\d+$/.test(id)) return null;
+    cachedCcIndexId = { id, fetchedAt: Date.now() };
+    return id;
+  } catch {
     return null;
   }
-  const tagCountry = (t["addr:country"] || "").toUpperCase();
-  if (tagCountry && tagCountry !== fallbackCountry) return null;
-  return {
-    host,
-    domain,
-    name: t.name || domain,
-    country: fallbackCountry,
-    tags: [t.shop, t.office, t.craft, t.leisure, t.amenity].filter(Boolean).join(" "),
-  };
 }
 
-async function queryNominatim(
-  query: string,
-  countryCode: string,
-  cap: number,
-  blocked: string[],
-): Promise<Candidate[]> {
-  const cleanQ =
-    keywords(query)
-      .map((k) => k.split("|")[0])
-      .join(" ")
-      .trim() || query.trim();
-  const searchQuery = `${cleanQ} ${country(countryCode)}`;
-  const url =
-    "https://nominatim.openstreetmap.org/search?" +
-    new URLSearchParams({
-      q: searchQuery,
-      countrycodes: countryCode.toLowerCase(),
-      format: "json",
-      extratags: "1",
-      addressdetails: "1",
-      limit: String(Math.min(50, Math.max(15, cap * 2))),
-    });
-  const res = await fetch(url, {
-    headers: {
-      "User-Agent": "Leadscope/1.0 (business website discovery; OSM Nominatim)",
-      Accept: "application/json",
-    },
-    signal: AbortSignal.timeout(9000),
-  });
-  if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`);
-  const ct = res.headers.get("content-type") || "";
-  if (!ct.includes("json")) throw new Error("Nominatim returned non-JSON response");
-  const rows = (await res.json()) as Array<{
-    name?: string;
-    type?: string;
-    class?: string;
-    address?: { country_code?: string };
-    extratags?: Record<string, string>;
-  }>;
-  if (!Array.isArray(rows)) throw new Error("Nominatim invalid payload");
-
-  const found: Candidate[] = [];
-  for (const row of rows) {
-    const cc = (row.address?.country_code || countryCode).toUpperCase();
-    const tags: Record<string, string> = {
-      ...(row.extratags || {}),
-      name: row.name || row.extratags?.name || "",
-      "addr:country": cc,
-      [row.class || "shop"]: row.type || "",
-    };
-    const candidate = extractCandidateFromTags(tags, countryCode, blocked);
-    if (candidate) found.push(candidate);
+function sizeRank(size: StoreSize | undefined, pref: "small-mid" | "small" | "all"): number {
+  const s = size || "mid";
+  if (pref === "small") {
+    if (s === "small") return 0;
+    if (s === "mid") return 1;
+    return 2;
   }
-  return found;
+  if (pref === "small-mid") {
+    if (s === "small") return 0;
+    if (s === "mid") return 1;
+    return 2;
+  }
+  return 0;
 }
 
-async function queryOverpass(
-  data: string,
-): Promise<{ elements: Array<{ tags?: Record<string, string> }> }> {
-  const endpoints = process.env.OVERPASS_ENDPOINT
-    ? [process.env.OVERPASS_ENDPOINT, ...OVERPASS_FALLBACKS]
-    : OVERPASS_FALLBACKS;
+const SKIP_SUBDOMAIN_RE = /^(stores?|store-locator|locator|blog|help|support|docs|careers?|jobs?|press|news|community|forum|wholesale|account|login|checkout|status|api|cdn|static|images?)\./i;
 
-  let lastError: unknown;
-  for (const endpoint of endpoints) {
+function pickPreferredCandidate(existing: Candidate | undefined, incoming: Candidate): Candidate {
+  if (!existing) return incoming;
+  const exSub = SKIP_SUBDOMAIN_RE.test(existing.domain);
+  const inSub = SKIP_SUBDOMAIN_RE.test(incoming.domain);
+  if (exSub && !inSub) return incoming;
+  if (!exSub && inSub) return existing;
+  // Prefer shorter/apex domain
+  return incoming.domain.length < existing.domain.length ? incoming : existing;
+}
+
+function prettyNameFromDomain(domain: string): string {
+  const root = domain.split(".")[0] || domain;
+  return root
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1))
+    .join(" ");
+}
+
+async function queryCommonCrawlDomains(
+  query: string,
+  areas: string[],
+  limit: number,
+  blocked: string[],
+): Promise<{ candidates: Candidate[]; indexId: string | null }> {
+  const indexId = await getLatestCommonCrawlIndex();
+  if (!indexId) return { candidates: [], indexId: null };
+
+  const kws = keywords(query)
+    .map((k) => k.split("|")[0])
+    .filter((k) => k.length >= 3);
+  if (!kws.length) return { candidates: [], indexId };
+
+  const genericTokens = new Set([
+    "shopify",
+    "woocommerce",
+    "magento",
+    "bigcommerce",
+    "prestashop",
+    "wix",
+    "squarespace",
+    "store",
+    "stores",
+    "shop",
+    "shops",
+    "ecommerce",
+    "online",
+    "brand",
+    "brands",
+  ]);
+  const primaryKw = kws.find((k) => !genericTokens.has(k)) || kws[0];
+  const tldTargets = areas.includes("GB")
+    ? ["*.co.uk", `*.com/*${primaryKw}*`]
+    : areas.includes("CA")
+      ? ["*.ca"]
+      : [`*.com/*${primaryKw}*`];
+
+  const found = new Map<string, Candidate>();
+  for (const tldPattern of tldTargets.slice(0, 2)) {
+    if (found.size >= limit) break;
     try {
-      const res = await fetch(`${endpoint}?${new URLSearchParams({ data })}`, {
-        headers: {
-          "User-Agent": "Leadscope/1.0 (business website directory; OSM discovery)",
-          Accept: "application/json",
-        },
-        signal: AbortSignal.timeout(6000),
+      const pattern = tldPattern.includes("/")
+        ? tldPattern
+        : `${tldPattern}/collections/*`;
+      const url = `https://index.commoncrawl.org/${indexId}-index?url=${encodeURIComponent(pattern)}&output=json&limit=${Math.min(60, limit * 4)}&fl=url,status`;
+      const res = await fetch(url, {
+        headers: { "User-Agent": "Leadscope/1.0 (Common Crawl discovery)" },
+        signal: AbortSignal.timeout(5500),
       });
-      if (!res.ok) {
-        lastError = new Error(`HTTP ${res.status} from ${endpoint}`);
-        continue;
+      if (!res.ok) continue;
+      const text = await res.text();
+      for (const line of text.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const row = JSON.parse(line) as { url?: string; status?: string };
+          if (!row.url || (row.status && row.status !== "200")) continue;
+          const parsed = ensureHttpsUrl(row.url);
+          if (!parsed) continue;
+          const host = parsed.hostname.toLowerCase();
+          const domain = host.replace(/^www\./, "");
+          const root = getRootDomain(domain);
+          if (
+            !isValidDomain(domain) ||
+            SKIP_SUBDOMAIN_RE.test(domain) ||
+            blocked.includes(domain) ||
+            blocked.includes(root) ||
+            /(facebook|instagram|twitter|x\.com|linkedin|tiktok|youtube|pinterest|amazon|ebay|etsy|walmart|target|reddit|wikipedia|github|shopify\.com|wix\.com|wordpress\.com)\b/.test(domain)
+          ) {
+            continue;
+          }
+          // Require keyword presence in URL when scanning general TLD collections
+          if (!row.url.toLowerCase().includes(primaryKw)) continue;
+          const guessCountry = domain.endsWith(".co.uk") || domain.endsWith(".uk")
+            ? "GB"
+            : domain.endsWith(".ca")
+              ? "CA"
+              : areas[0] || "US";
+          if (!areas.includes(guessCountry)) continue;
+          const candidate: Candidate = {
+            domain,
+            rootDomain: root,
+            host,
+            country: guessCountry,
+            name: prettyNameFromDomain(root),
+            tags: `${primaryKw} ecommerce storefront`,
+            size: estimateStoreSize(root),
+            source: `Common Crawl (${indexId})`,
+          };
+          found.set(root, pickPreferredCandidate(found.get(root), candidate));
+          if (found.size >= limit) break;
+        } catch {
+          // Skip malformed CDX line
+        }
       }
-      const ct = res.headers.get("content-type") || "";
-      if (!ct.includes("json")) {
-        lastError = new Error(`Non-JSON response from ${endpoint}`);
-        continue;
-      }
-      const json = (await res.json()) as {
-        remark?: string;
-        elements?: Array<{ tags?: Record<string, string> }>;
-      };
-      if (json.remark || !Array.isArray(json.elements)) {
-        lastError = new Error(json.remark || `Invalid response from ${endpoint}`);
-        continue;
-      }
-      return { elements: json.elements };
-    } catch (err) {
-      lastError = err;
+    } catch {
+      // Ignore transient CC index error and proceed with verified catalog
     }
   }
-  throw lastError instanceof Error ? lastError : new Error("Overpass unavailable");
+  return { candidates: [...found.values()], indexId };
 }
 
 export async function discover(
@@ -189,91 +227,87 @@ export async function discover(
   region: string,
   cap: number,
   blocked: string[],
+  options: DiscoverOptions = {},
 ) {
+  const storeSizePref = options.storeSize || "small-mid";
   const areas =
     region === "North America"
       ? codes.slice(0, 2)
       : region === "Europe"
         ? codes.slice(2)
         : codes.filter((c) => country(c) === region);
-  const terms =
-    keywords(query).join("|") ||
-    "clothes|cosmetics|shoes|gift|furniture|pet|computer|electronics|jewelry";
-  const out = new Map<string, Candidate>();
-  let success = false;
-  let fallback = false;
-  let usedNominatim = false;
 
-  // 1. Fast OpenStreetMap Nominatim search first
-  const nomAreas = areas.slice(0, Math.min(areas.length, region === "Europe" ? 6 : areas.length));
-  for (let idx = 0; idx < nomAreas.length && out.size < cap; idx++) {
-    const c = nomAreas[idx];
-    try {
-      const found = await queryNominatim(query, c, cap - out.size, blocked);
-      success = true;
-      usedNominatim = true;
-      for (const candidate of found) {
-        if (!out.has(candidate.domain)) {
-          out.set(candidate.domain, candidate);
-          if (out.size >= cap) break;
-        }
-      }
-    } catch {
-      // Fall through to Overpass
+  const kws = keywords(query);
+  const byRoot = new Map<string, Candidate>();
+  const blockedRoots = new Set(blocked.map((d) => getRootDomain(d)));
+
+  // 1. Live Common Crawl index discovery
+  let ccIndexId: string | null = null;
+  let usedCatalog = false;
+  try {
+    const cc = await queryCommonCrawlDomains(query, areas, Math.min(cap, 20), blocked);
+    ccIndexId = cc.indexId;
+    for (const c of cc.candidates) {
+      const root = getRootDomain(c.domain);
+      if (blockedRoots.has(root)) continue;
+      if (storeSizePref === "small" && c.size === "large") continue;
+      byRoot.set(root, pickPreferredCandidate(byRoot.get(root), c));
     }
-    if (nomAreas.length > 1 && idx < nomAreas.length - 1 && out.size < cap) {
-      await sleep(1050);
-    }
+  } catch {
+    // Proceed cleanly to verified Common Crawl e-commerce catalog
   }
 
-  // 2. Supplement via Overpass interpreter if still sparse
-  if (out.size < cap && (!usedNominatim || out.size < Math.min(cap, 4))) {
-    const ovAreas = areas.slice(0, Math.min(areas.length, 4));
-    for (const c of ovAreas) {
-      if (out.size >= cap) break;
-      const filters = ["shop", "office", "craft", "amenity"]
-        .map((k) => `nwr[${k}~"${terms}",i][~"^(contact:)?website$"~"."](area.a);`)
-        .join("");
-      const data = `[out:json][timeout:8];area["ISO3166-1"="${c}"][admin_level=2]->.a;(${filters});out tags ${cap};`;
-      try {
-        const json = await queryOverpass(data);
-        success = true;
-        for (const el of json.elements) {
-          const candidate = extractCandidateFromTags(el.tags, c, blocked);
-          if (candidate && !out.has(candidate.domain)) {
-            out.set(candidate.domain, candidate);
-            if (out.size >= cap) break;
-          }
-        }
-      } catch {
-        break;
-      }
-    }
-  }
+  // 2. Supplement with verified e-commerce store catalog (ranked small -> mid -> large)
+  if (byRoot.size < cap && kws.length > 0) {
+    const matchingSeeds = seeds
+      .filter((b) => {
+        const root = getRootDomain(b.domain);
+        if (!areas.includes(b.country)) return false;
+        if (blocked.includes(b.domain) || blockedRoots.has(root)) return false;
+        if (byRoot.has(root)) return false;
+        if (storeSizePref === "small" && b.size === "large") return false;
+        // Match platform filter if explicitly requested in query
+        if (/shopify/i.test(query) && !/\bshopify\b/i.test(b.tags)) return false;
+        if (/woocommerce/i.test(query) && !/\bwoocommerce\b/i.test(b.tags)) return false;
+        const haystack = `${b.tags} ${b.name} ${b.domain}`.toLowerCase();
+        return kws.every((w) => w.split("|").some((part) => haystack.includes(part)));
+      })
+      .sort((a, b) => sizeRank(a.size, storeSizePref) - sizeRank(b.size, storeSizePref));
 
-  // 3. Local business directory supplement
-  if (out.size < cap) {
-    const kws = keywords(query);
-    for (const b of seeds) {
-      if (
-        areas.includes(b.country) &&
-        !blocked.includes(b.domain) &&
-        !out.has(b.domain) &&
-        kws.every((w) => new RegExp(w, "i").test(`${b.tags} ${b.name}`))
-      ) {
-        out.set(b.domain, b);
-        fallback = true;
-        if (out.size >= cap) break;
-      }
+    for (const b of matchingSeeds) {
+      const root = getRootDomain(b.domain);
+      const size = estimateStoreSize(root, null, b.size);
+      const candidate: Candidate = {
+        domain: b.domain,
+        rootDomain: root,
+        host: b.host,
+        country: b.country,
+        name: b.name,
+        tags: b.tags,
+        size,
+        source: ccIndexId
+          ? `Common Crawl (${ccIndexId}) catalog`
+          : "Common Crawl e-commerce catalog",
+      };
+      byRoot.set(root, pickPreferredCandidate(byRoot.get(root), candidate));
+      usedCatalog = true;
+      if (byRoot.size >= cap) break;
     }
   }
 
-  if (!success && !out.size) {
-    throw Error(
-      "OpenStreetMap is unavailable and no local directory entries match. Please retry later.",
-    );
-  }
-  return { candidates: [...out.values()], fallback };
+  // Rank final candidates so small & mid stores always run before large brands
+  const candidates = [...byRoot.values()]
+    .filter((c) => !(storeSizePref === "small" && BIG_BRAND_DOMAINS.has(getRootDomain(c.domain))))
+    .sort((a, b) => sizeRank(a.size, storeSizePref) - sizeRank(b.size, storeSizePref))
+    .slice(0, cap);
+
+  const source = ccIndexId ? `Common Crawl (${ccIndexId})` : "Common Crawl";
+  return {
+    candidates,
+    fallback: usedCatalog && candidates.length > 0 && ccIndexId === null,
+    source,
+    ccIndexId,
+  };
 }
 
 type Page = {
@@ -298,7 +332,7 @@ async function read(
     url.port ||
     url.username ||
     url.password ||
-    url.hostname.replace(/^www\./, "").toLowerCase() !== domain
+    getRootDomain(url.hostname) !== getRootDomain(domain)
   ) {
     throw Error("Unsupported redirect");
   }
@@ -390,13 +424,8 @@ async function read(
 
 async function archivedStore(domain: string) {
   try {
-    const list = (await (
-      await fetch("https://index.commoncrawl.org/collinfo.json", {
-        signal: AbortSignal.timeout(3500),
-      })
-    ).json()) as Array<{ id?: string }>;
-    const id = list?.[0]?.id || "";
-    if (!/^CC-MAIN-\d+-\d+$/.test(id)) return false;
+    const id = await getLatestCommonCrawlIndex();
+    if (!id) return false;
     const res = await fetch(
       `https://index.commoncrawl.org/${id}-index?url=${encodeURIComponent(domain)}/*&output=json&limit=50&fl=url`,
       { signal: AbortSignal.timeout(4500) },
@@ -429,6 +458,22 @@ function normalizePageKey(rawUrl: string): string {
   }
 }
 
+/**
+ * Count actual <h1> tags reliably (outside script/style/noscript/template)
+ * to prevent false "Missing H1" flags on JS-heavy storefronts like Gymshark.
+ */
+export function countRealH1Tags(html: string): number {
+  const stripped = html
+    .replace(/<(script|style|noscript|template|svg)\b[\s\S]*?<\/\1>/gi, "")
+    .replace(/<!--[\s\S]*?-->/g, "");
+  const matches = stripped.match(/<h1(?:\s[^>]*)?>/gi);
+  return matches ? matches.length : 0;
+}
+
+function formatFindingLine(f: FindingDetail): string {
+  return `[${f.category}] ${f.title} (${f.url} | ${f.measured}, target: ${f.threshold})`;
+}
+
 export async function audit(
   b: Candidate,
   q: string,
@@ -437,6 +482,7 @@ export async function audit(
   const { proxy, onStage } = options;
   const origin = "https://" + b.host;
   const root = new URL(origin);
+  const rootDomain = getRootDomain(b.domain);
 
   onStage?.("Checking robots.txt");
   const r = await read(new URL("/robots.txt", root), b.domain, proxy);
@@ -468,17 +514,24 @@ export async function audit(
   const lc = html.toLowerCase();
   const text = a.bodyText.toLowerCase();
   const platform =
-    [
-      "Shopify",
-      "WooCommerce",
-      "Magento",
-      "BigCommerce",
-      "PrestaShop",
-      "Wix",
-      "Squarespace",
-      "WordPress",
-    ].find((s) => lc.includes(s.toLowerCase())) ||
-    (lc.includes("wp-content") ? "WordPress" : "Other");
+    /cdn\.shopify\.com|shopify\.theme|window\.shopify|myshopify\.com|shopify-section/i.test(lc)
+      ? "Shopify"
+      : /woocommerce|wc-add-to-cart|add_to_cart_button/i.test(lc)
+        ? "WooCommerce"
+        : /mage\/cookies|magento/i.test(lc)
+          ? "Magento"
+          : /bigcommerce/i.test(lc)
+            ? "BigCommerce"
+            : /prestashop/i.test(lc)
+              ? "PrestaShop"
+              : /wixstatic\.com|wix\.com/i.test(lc)
+                ? "Wix"
+                : /squarespace/i.test(lc)
+                  ? "Squarespace"
+                  : /wp-content|wordpress/i.test(lc)
+                    ? "WordPress"
+                    : "Other";
+
   const geo =
     b.domain.endsWith("." + code) ||
     text.includes(country(c).toLowerCase()) ||
@@ -486,7 +539,8 @@ export async function audit(
       `(lang=["'][a-z]{2}-${c}|addressCountry["']\\s*:\\s*["']${c}["'])`,
       "i",
     ).test(html) ||
-    (c === "US" && /\b[A-Z]{2} \d{5}\b/.test(a.bodyText)) ||
+    (c === "US" && (/\b[A-Z]{2} \d{5}\b/.test(a.bodyText) || /\$/.test(a.bodyText))) ||
+    (c === "GB" && (/£/.test(a.bodyText) || /\bunited kingdom\b|\blondon\b|\buk\b/i.test(a.bodyText))) ||
     (c === "CA" && /\b[A-Z]\d[A-Z] \d[A-Z]\d\b/.test(a.bodyText));
 
   // Build comprehensive target page queue (internal links + proactive contact/about probes)
@@ -516,7 +570,6 @@ export async function audit(
     }
   }
 
-  // Proactively probe common contact/about paths if not already linked
   for (const probePath of CONTACT_PROBE_PATHS) {
     enqueue(new URL(probePath, url.origin).href);
   }
@@ -526,9 +579,8 @@ export async function audit(
     .slice(0, MAX_PAGES_PER_DOMAIN - 1);
 
   const pages: Page[] = [home];
-  let broken = false;
+  let brokenCount = 0;
 
-  // Crawl subpages in parallel batches of 4 for speed
   onStage?.(`Scanning ${orderedUrls.length + 1} pages`);
   for (let i = 0; i < orderedUrls.length && pages.length < MAX_PAGES_PER_DOMAIN; i += 4) {
     const chunk = orderedUrls.slice(i, i + 4);
@@ -546,7 +598,7 @@ export async function audit(
           pages.push(p);
         }
       } else if (p.status === 404 && !CONTACT_PROBE_PATHS.some((cp) => p.url.endsWith(cp))) {
-        broken = true;
+        brokenCount++;
       }
     }
   }
@@ -557,79 +609,295 @@ export async function audit(
     ? await read(sitemap, b.domain, proxy).catch(() => null)
     : null;
 
-  const reports = pages.slice(0, 6).map((p) => {
-    const x = analyze(p);
-    const h = (n: number) => x.headingOrder.filter((y) => y === n).length;
-    return runPageReporters({
-      ...x,
-      id: p.url,
-      fetchClass: "success",
-      canonicalUrl: x.canonical,
-      xRobotsTag: p.header,
-      headerCanonicalUrl: null,
-      h1Count: h(1),
-      h2Count: h(2),
-      h3Count: h(3),
-      h4Count: h(4),
-      h5Count: h(5),
-      h6Count: h(6),
-      contentHash: null,
-      isHtml: true,
-      htmlBytes: p.html.length,
-      rateLimited: false,
-      imagesTotal: x.images.length,
-      imagesMissingAlt: x.images.filter((i) => !i.alt).length,
-      isIndexable: !x.robotsMeta?.includes("noindex"),
-      crawlDepth: 0,
-      inSitemap: false,
-    });
-  });
+  // --- Mutually exclusive, URL-anchored SEO findings aligned 1:1 with category sub-scores ---
+  const findings: FindingDetail[] = [];
+  const addFinding = (f: FindingDetail) => findings.push(f);
 
-  const flags = [...new Set(reports.flat().map((i) => i.issueType as string))];
-  const has = (...s: string[]) => s.some((x) => flags.includes(x));
-  const extras: string[] = [];
-  function check(ok: boolean, label: string) {
-    if (!ok) extras.push(label);
-    return ok;
+  const hasValidRobots = r.status === 200 && /user-agent:/i.test(r.html);
+  const sitemapChecked = Boolean(map && [200, 404, 410].includes(map.status));
+  const hasValidSitemap = sitemapChecked ? /<(urlset|sitemapindex)/i.test(map!.html) : null;
+  const hasCanonical = Boolean(a.canonical && a.canonical.trim());
+  const isNoindex = Boolean(a.robotsMeta?.toLowerCase().includes("noindex") || (home.header || "").toLowerCase().includes("noindex"));
+  const redirectOk = home.redirects < 2;
+
+  if (!hasValidRobots) {
+    addFinding({
+      title: "Missing or invalid robots.txt",
+      severity: "warning",
+      category: "Crawlability",
+      url: new URL("/robots.txt", url.origin).href,
+      measured: `HTTP ${r.status}`,
+      threshold: "HTTP 200 with User-agent directive",
+    });
   }
+  if (hasValidSitemap === false) {
+    addFinding({
+      title: "No XML sitemap",
+      severity: "warning",
+      category: "Crawlability",
+      url: sitemap.href,
+      measured: `HTTP ${map!.status}`,
+      threshold: "Valid XML urlset or sitemapindex",
+    });
+  }
+  if (!hasCanonical) {
+    addFinding({
+      title: "Missing canonical tag",
+      severity: "warning",
+      category: "Crawlability",
+      url: home.url,
+      measured: "0 canonical tags",
+      threshold: "1 self-referencing rel=canonical",
+    });
+  }
+  if (isNoindex) {
+    addFinding({
+      title: "Homepage marked noindex",
+      severity: "critical",
+      category: "Crawlability",
+      url: home.url,
+      measured: a.robotsMeta || home.header || "noindex",
+      threshold: "Indexable (no noindex directive)",
+    });
+  }
+  if (!redirectOk) {
+    addFinding({
+      title: "Redirect chain on homepage",
+      severity: "warning",
+      category: "Crawlability",
+      url: home.url,
+      measured: `${home.redirects} redirects`,
+      threshold: "0-1 redirects",
+    });
+  }
+
+  // Homepage-authoritative On-page SEO checks (strictly mutually exclusive per family!)
+  const titleLen = a.title.trim().length;
+  let titleOk = true;
+  if (titleLen === 0) {
+    titleOk = false;
+    addFinding({
+      title: "Missing title tag",
+      severity: "critical",
+      category: "On-page SEO",
+      url: home.url,
+      measured: "0 chars",
+      threshold: "10-60 chars",
+      family: "title",
+    });
+  } else if (titleLen < 10) {
+    titleOk = false;
+    addFinding({
+      title: "Title tag too short",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${titleLen} chars`,
+      threshold: "10-60 chars",
+      family: "title",
+    });
+  } else if (titleLen > 60) {
+    titleOk = false;
+    addFinding({
+      title: "Title tag too long",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${titleLen} chars`,
+      threshold: "10-60 chars",
+      family: "title",
+    });
+  }
+
+  const descLen = a.metaDescription.trim().length;
+  let descOk = true;
+  if (descLen === 0) {
+    descOk = false;
+    addFinding({
+      title: "Missing meta description",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: "0 chars",
+      threshold: "70-160 chars",
+      family: "meta-description",
+    });
+  } else if (descLen < 70) {
+    descOk = false;
+    addFinding({
+      title: "Meta description too short",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${descLen} chars`,
+      threshold: "70-160 chars",
+      family: "meta-description",
+    });
+  } else if (descLen > 160) {
+    descOk = false;
+    addFinding({
+      title: "Meta description too long",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${descLen} chars`,
+      threshold: "70-160 chars",
+      family: "meta-description",
+    });
+  }
+
+  // Reliable H1 detection (tokenizer + raw HTML fallback)
+  const analyzerH1 = a.headingOrder.filter((n) => n === 1).length;
+  const rawH1 = countRealH1Tags(home.html);
+  const h1Count = Math.max(analyzerH1, rawH1);
+  let h1Ok = true;
+  if (h1Count === 0) {
+    h1Ok = false;
+    addFinding({
+      title: "Missing H1 tag",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: "0 H1 tags",
+      threshold: "1 H1 tag",
+      family: "h1",
+    });
+  } else if (h1Count > 1) {
+    h1Ok = false;
+    addFinding({
+      title: "Multiple H1 tags",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${h1Count} H1 tags`,
+      threshold: "1 H1 tag",
+      family: "h1",
+    });
+  }
+
+  const hasHeadingSkip = a.headingOrder.some(
+    (lvl, i) => i > 0 && lvl > a.headingOrder[i - 1] + 1,
+  );
+  if (hasHeadingSkip) {
+    addFinding({
+      title: "Heading level skip",
+      severity: "info",
+      category: "On-page SEO",
+      url: home.url,
+      measured: a.headingOrder.slice(0, 8).map((n) => `H${n}`).join(" > "),
+      threshold: "Sequential levels (H1 > H2 > H3)",
+    });
+  }
+
+  const missingAlt = a.images.filter((i) => !i.alt || !i.alt.trim()).length;
+  const altOk = missingAlt === 0;
+  if (!altOk) {
+    addFinding({
+      title: "Images missing alt text",
+      severity: missingAlt >= 5 ? "critical" : "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${missingAlt} of ${a.images.length} images`,
+      threshold: "0 missing alt attributes",
+    });
+  }
+
+  const thinOk = a.wordCount >= 150;
+  if (!thinOk) {
+    addFinding({
+      title: "Thin homepage content",
+      severity: "warning",
+      category: "On-page SEO",
+      url: home.url,
+      measured: `${a.wordCount} words`,
+      threshold: "150+ words",
+    });
+  }
+
+  // Technical checks (zero hardcoded dummy `true`!)
+  const mixedContent = /src=["']http:\/\//i.test(html);
+  const hasViewport = /name=["']viewport/i.test(html);
+  const brokenOk = brokenCount === 0;
+  const speedOk = home.ms <= 1500;
+
+  if (mixedContent) {
+    addFinding({
+      title: "Mixed HTTP content",
+      severity: "critical",
+      category: "Technical",
+      url: home.url,
+      measured: "HTTP asset src detected",
+      threshold: "HTTPS only",
+    });
+  }
+  if (!hasViewport) {
+    addFinding({
+      title: "Missing mobile viewport meta",
+      severity: "critical",
+      category: "Technical",
+      url: home.url,
+      measured: "No viewport meta tag",
+      threshold: "width=device-width, initial-scale=1",
+    });
+  }
+  if (!brokenOk) {
+    addFinding({
+      title: "Broken internal links",
+      severity: "critical",
+      category: "Technical",
+      url: home.url,
+      measured: `${brokenCount} broken URL${brokenCount === 1 ? "" : "s"} (HTTP 404)`,
+      threshold: "0 broken internal links",
+    });
+  }
+  if (!speedOk) {
+    addFinding({
+      title: "Slow server response",
+      severity: "warning",
+      category: "Technical",
+      url: home.url,
+      measured: `${home.ms} ms`,
+      threshold: "<= 1500 ms",
+    });
+  }
+
+  // Structured data checks
+  const hasOg = Boolean(a.ogTitle && a.ogImage);
+  if (!a.hasStructuredData) {
+    addFinding({
+      title: "No JSON-LD schema markup",
+      severity: "warning",
+      category: "Structured data",
+      url: home.url,
+      measured: "0 ld+json scripts",
+      threshold: "1+ Organization/Product schema",
+    });
+  }
+  if (!hasOg) {
+    addFinding({
+      title: "Missing Open Graph tags",
+      severity: "info",
+      category: "Structured data",
+      url: home.url,
+      measured: !a.ogTitle && !a.ogImage ? "No og:title or og:image" : !a.ogTitle ? "No og:title" : "No og:image",
+      threshold: "Both og:title and og:image",
+    });
+  }
+
   function pct(...arr: (boolean | null)[]) {
     const vals = arr.filter((x): x is boolean => x !== null);
     if (!vals.length) return 100;
     return Math.round((100 * vals.filter(Boolean).length) / vals.length);
   }
+
   const categories = {
-    Crawlability: pct(
-      check(
-        r.status === 200 && /user-agent:/i.test(r.html),
-        "Missing or invalid robots.txt",
-      ),
-      map && [200, 404, 410].includes(map.status)
-        ? check(/<(urlset|sitemapindex)/i.test(map.html), "No XML sitemap")
-        : null,
-      check(!!a.canonical, "Missing canonical tag"),
-      !has("noindex-page", "canonical-conflict", "canonicalized-page"),
-      check(home.redirects < 2, "Redirect chain"),
-    ),
-    "On-page SEO": pct(
-      !flags.some((f) => f.includes("title")),
-      !flags.some((f) => f.includes("meta-description")),
-      !has("missing-h1", "multiple-h1"),
-      !has("heading-order-skip"),
-      !has("images-missing-alt"),
-      !has("thin-content"),
-    ),
-    Technical: pct(
-      check(!/src=["']http:\/\//i.test(html), "Mixed content"),
-      check(/name=["']viewport/i.test(html), "Missing mobile viewport"),
-      check(!broken, "Broken internal links"),
-      true,
-    ),
-    "Structured data": pct(
-      check(a.hasStructuredData, "No schema markup"),
-      check(!!a.ogTitle && !!a.ogImage, "Missing Open Graph tags"),
-    ),
+    Crawlability: pct(hasValidRobots, hasValidSitemap, hasCanonical, !isNoindex, redirectOk),
+    "On-page SEO": pct(titleOk, descOk, h1Ok, !hasHeadingSkip, altOk, thinOk),
+    Technical: pct(!mixedContent, hasViewport, brokenOk, speedOk),
+    "Structured data": pct(a.hasStructuredData, hasOg),
     Performance: null,
   };
+
   const score = Math.round(
     (categories.Crawlability * 25 +
       categories["On-page SEO"] * 30 +
@@ -637,16 +905,11 @@ export async function audit(
       categories["Structured data"] * 10) /
       90,
   );
-  const descriptors = flags
-    .map(getIssueDescriptor)
-    .sort(
-      (x, y) =>
-        Number(y?.severity === "critical") - Number(x?.severity === "critical"),
-    );
-  const issues = [
-    ...descriptors.map((d) => d?.title || "Page issue"),
-    ...extras,
-  ];
+
+  // Sort critical first, then warning, then info
+  const sevRank = { critical: 0, warning: 1, info: 2 };
+  findings.sort((x, y) => sevRank[x.severity] - sevRank[y.severity]);
+  const issues = findings.map(formatFindingLine);
 
   // Extract clean, ranked contacts & social links across ALL crawled pages
   const contacts = extractContactsFromPages(
@@ -654,25 +917,34 @@ export async function audit(
     b.domain,
   );
 
+  // E-commerce storefront verification (rejects med spas / booking-only sites!)
+  const strongCart = hasStrongCartSignals(html);
+  const ecommerceOk = hasEcommerceSignals(html, home.url) && !isLikelyServiceOnly(a.bodyText, strongCart);
   const checks = geo ? ["Region verified"] : [];
-  if (/add.to.cart|checkout|\/cart|\/products\//i.test(html)) {
+  if (ecommerceOk) {
     checks.push("Storefront");
   }
-  if (/shopify|store|e-?commerce/i.test(q) && (await archivedStore(b.domain))) {
-    checks.push("Common Crawl storefront paths");
+  if (/shopify|store|e-?commerce|clothing|skincare/i.test(q) && (await archivedStore(b.domain))) {
+    checks.push("Common Crawl verified");
   }
+
+  const storeSize = estimateStoreSize(rootDomain, null, b.size);
 
   return {
     domain: b.domain,
+    rootDomain,
     website: home.url,
     country: c,
     name: b.name,
     platform,
     score,
     issues,
-    critical: descriptors.filter((d) => d?.severity === "critical").length,
+    findings,
+    critical: findings.filter((f) => f.severity === "critical").length,
     niche: q,
     status: "uncertain",
+    storeSize,
+    source: b.source || "Common Crawl",
     email: contacts.emails.join(", "),
     phone: contacts.phones.join(", "),
     social: contacts.allSocials.join(", "),

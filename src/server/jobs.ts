@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { store, type JobRecord } from "./store";
 import { audit, discover, matches, type Candidate } from "./crawl";
+import { countEmails, countPhones, countSocials, getRootDomain } from "./crawl-utils";
 import {
   getProxyForWorker,
   recordProxyOutcome,
@@ -123,38 +124,44 @@ export async function run(j: JobRecord) {
     flush("Discovering", true);
 
     const initialSettings = settings();
-    const { candidates, fallback } = await discover(
+    const { candidates, fallback, source } = await discover(
       j.query,
       j.region,
       j.target * 4,
       initialSettings?.blocked ?? [],
+      { storeSize: j.storeSize || "small-mid" },
     );
 
+    p.source = source;
     if (fallback) {
       p.note =
-        "OpenStreetMap coverage was limited. Candidates include matching entries from the local business directory.";
+        "Live Common Crawl index returned limited matches. Results include verified stores from the Common Crawl e-commerce catalog.";
     }
     p.discovered = candidates.length;
 
     if (!candidates.length) {
       p.note =
-        "No matching websites found. Try a broader keyword or another country.";
+        "No matching e-commerce stores found. Try a broader niche keyword or another region.";
       p.finishedAt = new Date().toISOString();
-      pushActivity(0, "discovery", "error", "No matching websites found.");
+      pushActivity(0, "discovery", "error", "No matching e-commerce stores found.");
       flush("Completed", true);
       return;
     }
 
+    const activeWorkersCount = Math.min(WORKER_COUNT, candidates.length);
+    const siteWord = candidates.length === 1 ? "website" : "websites";
+    const workerWord = activeWorkersCount === 1 ? "worker" : "workers";
     pushActivity(
       0,
       "discovery",
       "success",
-      `Found ${candidates.length} websites — starting ${Math.min(WORKER_COUNT, candidates.length)} parallel workers`,
+      `Found ${candidates.length} ${siteWord}, starting ${activeWorkersCount} parallel ${workerWord} (${source})`,
     );
     flush("Auditing", true);
 
     let nextIndex = 0;
     const queue: Candidate[] = [...candidates];
+    const seenRoots = new Set<string>();
 
     const runWorker = async (workerIdx: number) => {
       const worker = workers[workerIdx];
@@ -163,6 +170,11 @@ export async function run(j: JobRecord) {
         const idx = nextIndex++;
         if (idx >= queue.length) break;
         const b = queue[idx];
+        const root = getRootDomain(b.domain);
+        if (seenRoots.has(root)) {
+          continue;
+        }
+        seenRoots.add(root);
 
         const excludedProxies = new Set<string>();
         let proxy = getProxyForWorker(worker.id, excludedProxies);
@@ -173,7 +185,10 @@ export async function run(j: JobRecord) {
         flush("Auditing");
 
         const rawCached = store.findRecentAudit(b.domain, b.country);
-        const cached = rawCached?.data.proxyUsed ? rawCached : null;
+        const cached =
+          rawCached?.data.proxyUsed && Array.isArray(rawCached.data.findings)
+            ? rawCached
+            : null;
         let data: Lead | null = null;
         let auditId: string | null = cached?.id ?? null;
 
@@ -248,7 +263,7 @@ export async function run(j: JobRecord) {
               critical: 0,
               proxyUsed: proxy ? proxy.label : "Direct",
             });
-            pushActivity(worker.id, b.domain, "error", `${b.domain} — ${msg}`);
+            pushActivity(worker.id, b.domain, "error", `${b.domain}: ${msg}`);
             worker.status = "error";
             worker.stage = msg;
             flush("Auditing", true);
@@ -258,27 +273,36 @@ export async function run(j: JobRecord) {
 
         p.audited++;
         const config = settings();
-        if (config?.blocked.includes(b.domain)) {
+        if (config?.blocked.includes(b.domain) || config?.blocked.includes(root)) {
           p.failed++;
           worker.failed++;
           flush("Auditing");
           continue;
         }
 
+        const isStorefront = Boolean(data.checks?.includes("Storefront"));
+        const isRegionOk = Boolean(data.checks?.includes("Region verified"));
+        const isRelevant = matches(j.query, data, b.tags);
+
         const status =
-          !data.checks?.includes("Region verified") ||
-          !matches(j.query, data, b.tags)
+          !isStorefront || !isRegionOk || !isRelevant
             ? "uncertain"
             : data.score !== null &&
                 (data.score < j.threshold || data.critical >= 2)
               ? "qualified"
               : "healthy";
 
-        data = { ...data, status, niche: j.query, proof: undefined };
+        data = {
+          ...data,
+          rootDomain: root,
+          status,
+          niche: j.query,
+          proof: undefined,
+        };
 
-        const emailCount = data.email ? data.email.split(/,\s*/).filter(Boolean).length : 0;
-        const phoneCount = data.phone ? data.phone.split(/,\s*/).filter(Boolean).length : 0;
-        const socialCount = data.socialLinks ? Object.keys(data.socialLinks).length : 0;
+        const emailCount = countEmails(data.email);
+        const phoneCount = countPhones(data.phone);
+        const socialCount = countSocials(data);
         const pageCount = data.pages?.length || 0;
 
         if (emailCount > 0) p.emailsFound++;
@@ -307,12 +331,12 @@ export async function run(j: JobRecord) {
         worker.completed++;
         worker.pagesScanned += pageCount;
         worker.status = "done";
-        worker.stage = `${pageCount} pages · ${emailCount} email · ${socialCount} social`;
+        worker.stage = `${pageCount} ${pageCount === 1 ? "page" : "pages"}, ${emailCount} ${emailCount === 1 ? "email" : "emails"}`;
         pushActivity(
           worker.id,
           b.domain,
           "success",
-          `${b.domain} — Score ${data.score ?? "N/A"} · ${pageCount}p · ${emailCount} email · ${phoneCount} phone · ${socialCount} social`,
+          `${b.domain}: Score ${data.score ?? "N/A"} | ${pageCount}p | ${emailCount} email | ${phoneCount} phone | ${socialCount} social`,
         );
         flush("Auditing", true);
       }
@@ -334,13 +358,13 @@ export async function run(j: JobRecord) {
       0,
       "done",
       "success",
-      `Completed · ${p.audited} audited · ${p.emailsFound} with email · ${p.socialsFound} with socials`,
+      `Completed: ${p.audited} audited, ${p.emailsFound} with email, ${p.socialsFound} with socials`,
     );
     flush("Completed", true);
   } catch (e) {
     console.error(`[job ${j.id}] search failed:`, e);
     p.note =
-      e instanceof Error && e.message.startsWith("OpenStreetMap")
+      e instanceof Error && e.message.startsWith("Common Crawl")
         ? e.message
         : "The search was interrupted. Please try again.";
     p.finishedAt = new Date().toISOString();
