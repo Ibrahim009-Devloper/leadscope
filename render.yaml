@@ -1,0 +1,36 @@
+# Render Blueprint for Leadscope (React + Vite + Express Node.js)
+# Deploy via Render Dashboard -> New -> Blueprint -> Connect this GitHub repo.
+
+services:
+  - type: web
+    name: leadscope-seo-explorer
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # Render auto-generates a 256-bit base64 secret so encrypted proxy/API
+      # credentials stay readable across restarts.
+      - key: BYOK_ENCRYPTION_KEY
+        generateValue: true
+      # Set your private API keys / proxies securely in the Render Dashboard:
+      - key: OPEN_PAGERANK_KEY
+        sync: false
+      - key: OPEN_PAGERANK_PROXY_URL
+        sync: false
+      - key: PAGESPEED_KEY
+        sync: false
+      - key: OVERPASS_ENDPOINT
+        sync: false
+      # Optional: if you upgrade to a paid plan and attach a Persistent Disk
+      # mounted at /var/data, uncomment disk below and set DATA_DIR=/var/data.
+      # - key: DATA_DIR
+      #   value: /var/data
+    # disk:
+    #   name: leadscope-data
+    #   mountPath: /var/data
+    #   sizeGB: 1
