@@ -429,6 +429,17 @@ async function startServer() {
     fail("Unsupported action");
   });
 
+  app.get("/favicon.ico", (_req, res) => {
+    const svgPath = path.resolve(__dirname, "public/favicon.svg");
+    if (fs.existsSync(svgPath)) {
+      res.setHeader("Content-Type", "image/svg+xml");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      res.sendFile(svgPath);
+      return;
+    }
+    res.status(204).end();
+  });
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -445,8 +456,11 @@ async function startServer() {
         if (!exists) res.status(404);
         res.sendFile(path.join(distPath, "index.html"));
       });
-      app.get("*", (_req, res) => {
+      app.get(["/", "/index.html"], (_req, res) => {
         res.sendFile(path.join(distPath, "index.html"));
+      });
+      app.get("*", (_req, res) => {
+        res.status(404).sendFile(path.join(distPath, "index.html"));
       });
     }
   }

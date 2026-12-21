@@ -1930,32 +1930,66 @@ function LeadscopeWorkspace() {
             )}
             {modal === "Terms of use" && (
               <>
+                <small>Effective date: December 20, 2026</small>
+                <h3>1. Service scope</h3>
                 <p>
-                  Leadscope analyzes publicly accessible e-commerce websites
-                  discovered via Common Crawl for SEO health auditing and
-                  contact research. You are responsible for complying with
-                  applicable outreach, anti-spam, and website terms laws in your
-                  jurisdiction.
+                  Leadscope is a free, open workspace for discovering publicly
+                  accessible e-commerce storefronts via Common Crawl and
+                  running automated homepage SEO audits and public contact
+                  extraction. Leadscope does not require accounts or sell paid
+                  subscriptions in this app.
                 </p>
+                <h3>2. Responsible outreach</h3>
                 <p>
-                  Audit results are provided as-is without warranty. Always
-                  verify findings and contact addresses before sending outreach.
+                  You are responsible for complying with applicable email,
+                  privacy, anti-spam, and website terms laws (such as GDPR,
+                  PECR, and CAN-SPAM) before contacting any business listed in
+                  exported reports.
+                </p>
+                <h3>3. Data accuracy & availability</h3>
+                <p>
+                  Automated SEO scores and extracted contact details are
+                  provided as-is without warranty. Always review findings and
+                  verify contact addresses manually before outreach.
+                </p>
+                <h3>4. Suppressions & takedowns</h3>
+                <p>
+                  Use the Suppression list to exclude any domain from future
+                  searches and revoke any previously generated shareable report
+                  links.
                 </p>
               </>
             )}
             {modal === "Privacy notice" && (
               <>
+                <small>Effective date: December 20, 2026</small>
+                <h3>1. Workspace cookie</h3>
                 <p>
-                  Guest workspaces are identified by an anonymous browser cookie
-                  to keep your search history, saved leads, and suppression list
-                  separated. Proxy credentials and optional API keys are
-                  encrypted server-side with AES-256-GCM and never returned in
-                  plaintext.
+                  Leadscope uses an anonymous browser cookie solely to keep
+                  your search history, saved leads, and suppression list
+                  separated per guest workspace. Clearing cookies disconnects
+                  that workspace.
                 </p>
+                <h3>2. Stored data & security</h3>
                 <p>
-                  No personal user profile is required. Leadscope only stores
-                  public business contact details extracted from audited store
-                  pages.
+                  Only publicly accessible business details (domain, SEO audit
+                  metrics, public business email, phone, and social links) are
+                  stored. Optional DataForSEO API keys and Webshare proxy
+                  credentials are encrypted at rest with AES-256-GCM and never
+                  returned to the browser in plaintext.
+                </p>
+                <h3>3. Third-party lookups</h3>
+                <p>
+                  Searches query the public Common Crawl index and audited
+                  storefronts directly (or via proxies you add). Optional
+                  shareable reports can request Google PageSpeed Insights and
+                  Open PageRank metrics when configured on the server.
+                </p>
+                <h3>4. Deletion</h3>
+                <p>
+                  Suppressing a domain hides it from your results and revokes
+                  shared reports. You can remove any saved proxy credentials at
+                  any time from the Proxies page.
                 </p>
               </>
             )}
@@ -1972,6 +2006,24 @@ export default function App() {
   if (pathname.startsWith("/report/")) {
     const id = pathname.slice("/report/".length).replace(/\/+$/, "");
     return <ReportPage id={id} />;
+  }
+  if (pathname !== "/" && pathname !== "/index.html") {
+    return (
+      <main className="report report-404">
+        <header>
+          <b>Leadscope</b>
+          <a href="/">Back to explorer</a>
+        </header>
+        <p className="report-code">404</p>
+        <h1>Page not found</h1>
+        <p>The page &ldquo;{pathname}&rdquo; does not exist in Leadscope.</p>
+        <div className="row" style={{ justifyContent: "flex-start", marginTop: 18 }}>
+          <a className="report-cta" href="/">
+            Return to Lead explorer
+          </a>
+        </div>
+      </main>
+    );
   }
   return <LeadscopeWorkspace />;
 }
