@@ -62,16 +62,17 @@ import {
   splitCleanPhones,
   splitSocialColumns,
 } from "@/utils/export-utils";
+import {
+  loadActiveJobId,
+  loadLocalWorkspace,
+  mergeWorkspaceState,
+  saveActiveJobId,
+  saveLocalWorkspace,
+  type WorkspaceState,
+} from "@/utils/workspace-storage";
 import ReportPage from "./ReportPage";
 
-type State = {
-  saved: string[];
-  blocked: string[];
-  balance: string | null;
-  ready: boolean;
-  jobs: Job[];
-  rows: { job: string; data: Lead }[];
-};
+type State = WorkspaceState;
 
 const nav = [
   "Lead explorer",
@@ -83,7 +84,7 @@ const nav = [
 ];
 const icons = [Compass, History, Bookmark, Server, ShieldBan, KeyRound];
 const intro = [
-  "Discover and qualify businesses with SEO opportunities.",
+  "Discover e-commerce stores and segment prospects into Qualified, Worth pitching, and Healthy tiers.",
   "Track discovery jobs and revisit previous results.",
   "Your bookmarked businesses across all searches.",
   "Add Webshare proxies, auto-authenticate, and assign 1 proxy per worker.",
@@ -103,9 +104,17 @@ const initial: State = {
 };
 
 function LeadscopeWorkspace() {
-  const [state, set] = useState<State>(initial);
+  const [state, set] = useState<State>(() => loadLocalWorkspace() || initial);
   const [view, V] = useState(0);
-  const [job, J] = useState("demo");
+  const [job, J] = useState<string>(() => {
+    const local = loadLocalWorkspace();
+    const savedId = loadActiveJobId();
+    if (savedId && savedId !== "demo" && local?.jobs.some((j) => j.id === savedId)) {
+      return savedId;
+    }
+    if (local?.jobs[0]) return local.jobs[0].id;
+    return "demo";
+  });
   const [modal, M] = useState("");
   const [menu, U] = useState("");
   const [selected, S] = useState<string[]>([]);
@@ -123,6 +132,7 @@ function LeadscopeWorkspace() {
   const [test, A] = useState("");
   const [paid, Y] = useState(false);
   const [target, N] = useState("25");
+  const [thresholdInput, setThresholdInput] = useState("60");
   const [storeSizePref, setStoreSizePref] = useState<"small-mid" | "small" | "all">("small-mid");
   const [healthInfo, setHealthInfo] = useState<{ status: string; timestamp?: string } | null>(null);
   const [proxies, setProxies] = useState<PublicProxy[]>([]);
@@ -133,6 +143,12 @@ function LeadscopeWorkspace() {
   const [activityOpen, setActivityOpen] = useState(true);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const loaded = useRef(false);
+  const stateRef = useRef<State>(state);
+  const jobRef = useRef<string>(job);
+  const consecutiveRefreshFailures = useRef(0);
+  const hydratedKeyRef = useRef("");
+  stateRef.current = state;
+  jobRef.current = job;
 
   async function refreshProxies() {
     try {
@@ -216,16 +232,54 @@ function LeadscopeWorkspace() {
   }
 
   async function refresh(first = false) {
-    try {
-      const res = await fetch(endpoint, { cache: "no-store" });
-      const data = await res.json();
-      if (!res.ok || !Array.isArray(data.jobs)) {
-        throw new Error(data?.error || "Unable to load workspace.");
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(endpoint, { cache: "no-store" });
+        const data = await res.json();
+        if (!res.ok || !Array.isArray(data.jobs)) {
+          throw new Error(data?.error || "Unable to load workspace.");
+        }
+        consecutiveRefreshFailures.current = 0;
+        const localBase = stateRef.current.jobs.length > 0 ? stateRef.current : loadLocalWorkspace();
+        const { merged, missingOnServer } = mergeWorkspaceState(data as State, localBase);
+        set(merged);
+        saveLocalWorkspace(merged);
+
+        if (missingOnServer && missingOnServer.jobs.length > 0) {
+          const sig = missingOnServer.jobs.map((j) => j.id).sort().join(",");
+          if (hydratedKeyRef.current !== sig) {
+            hydratedKeyRef.current = sig;
+            void fetch(endpoint, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "hydrate", ...missingOnServer }),
+            }).catch(() => {
+              hydratedKeyRef.current = "";
+            });
+          }
+        }
+
+        if (first) {
+          const curJob = jobRef.current;
+          if (curJob !== "demo" && merged.jobs.some((j) => j.id === curJob)) {
+            J(curJob);
+          } else if (merged.jobs[0]) {
+            J(merged.jobs[0].id);
+          }
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+        }
       }
-      set(data as State);
-      if (first && data.jobs[0]) J(data.jobs[0].id);
-    } catch {
-      T("Unable to load workspace. Please reload.");
+    }
+    consecutiveRefreshFailures.current += 1;
+    // Never wipe existing workspace state or reset to sample data on transient errors
+    if (consecutiveRefreshFailures.current >= 2 && lastErr) {
+      T("Connection hiccup while syncing workspace. Your loaded results are preserved.");
     }
   }
 
@@ -261,6 +315,10 @@ function LeadscopeWorkspace() {
   }, [running]);
 
   useEffect(() => {
+    saveActiveJobId(job);
+  }, [job]);
+
+  useEffect(() => {
     if (toast) {
       const id = setTimeout(() => T(""), 3800);
       return () => clearTimeout(id);
@@ -292,6 +350,7 @@ function LeadscopeWorkspace() {
     setShowCopyFallback(false);
     Y(false);
     N("25");
+    setThresholdInput("60");
     U("");
     H(false);
   }
@@ -482,7 +541,7 @@ function LeadscopeWorkspace() {
   const progressVal =
     current.status === "Discovering"
       ? Math.max(1, Math.round(progressMax * 0.08))
-      : Math.min(progressMax, Math.max(p.audited, p.qualified));
+      : Math.min(progressMax, Math.max(p.audited + p.failed, p.qualified));
 
   const filtered = ls
     .filter(
@@ -1596,7 +1655,7 @@ function LeadscopeWorkspace() {
                 </label>
                 <div className="row">
                   <label>
-                    Target leads
+                    Target stores
                     <input
                       type="number"
                       value={target}
@@ -1607,20 +1666,21 @@ function LeadscopeWorkspace() {
                     />
                   </label>
                   <label>
-                    SEO score below
+                    Qualified score below
                     <input
                       name="threshold"
                       type="number"
                       min="1"
                       max="100"
-                      defaultValue="60"
+                      value={thresholdInput}
+                      onChange={(e) => setThresholdInput(e.target.value)}
                       required
                     />
                   </label>
                 </div>
                 <p>
-                  Sites with 2+ critical issues also qualify. Up to{" "}
-                  {Math.min(400, Math.max(+target * 4, 0))} domains checked.
+                  Qualified: score below {thresholdInput || 60} or 2+ critical issues. Worth pitching: score {thresholdInput || 60}–75 with 2+ real findings. Up to{" "}
+                  {Math.min(400, Math.max(+target * 4, 0))} stores checked.
                 </p>
                 <label className="toggle">
                   <input

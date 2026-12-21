@@ -72,8 +72,11 @@ const DATA_FILE = process.env.LEADSCOPE_DATA_FILE
   ? path.resolve(process.env.LEADSCOPE_DATA_FILE)
   : path.resolve(process.env.DATA_DIR || process.cwd(), ".leadscope-data.json");
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_AUDITS = 150;
 
 let memory: StoreData | null = null;
+let writeSeq = 0;
+let pendingTimer: ReturnType<typeof setTimeout> | null = null;
 
 function emptyStore(): StoreData {
   return {
@@ -108,10 +111,24 @@ function load(): StoreData {
   return memory;
 }
 
-function persist(data: StoreData): void {
+function persist(data: StoreData, immediate = true): void {
+  if (!immediate) {
+    if (!pendingTimer) {
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (memory) persist(memory, true);
+      }, 1500);
+      pendingTimer.unref?.();
+    }
+    return;
+  }
+  if (pendingTimer) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
   try {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
-    const tmp = `${DATA_FILE}.tmp`;
+    const tmp = `${DATA_FILE}.${process.pid}.${++writeSeq}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
     fs.renameSync(tmp, DATA_FILE);
   } catch {
@@ -127,9 +144,21 @@ export const store = {
 
   getOrCreateWorkspace(id?: string): { workspace: WorkspaceRecord; created: boolean } {
     const db = load();
-    if (id && /^[a-f0-9-]{36}$/.test(id)) {
-      const existing = db.workspaces.find((w) => w.id === id);
+    const validId = id && /^[a-f0-9-]{36}$/.test(id) ? id : null;
+    if (validId) {
+      const existing = db.workspaces.find((w) => w.id === validId);
       if (existing) return { workspace: { ...existing }, created: false };
+      // Preserve the client's existing UUID across ephemeral container restarts
+      const restored: WorkspaceRecord = {
+        id: validId,
+        saved: [],
+        blocked: [],
+        secret: null,
+        balance: null,
+      };
+      db.workspaces.push(restored);
+      persist(db);
+      return { workspace: { ...restored }, created: false };
     }
     const workspace: WorkspaceRecord = {
       id: crypto.randomUUID(),
@@ -192,12 +221,14 @@ export const store = {
     const db = load();
     const idx = db.jobs.findIndex((j) => j.id === id);
     if (idx === -1) return;
+    const nextStatus = patch.status !== undefined ? patch.status : db.jobs[idx].status;
     db.jobs[idx] = {
       ...db.jobs[idx],
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.progress !== undefined ? { progress: structuredClone(patch.progress) } : {}),
     };
-    persist(db);
+    const isTerminal = nextStatus === "Completed" || nextStatus === "Failed";
+    persist(db, isTerminal);
   },
 
   findRecentAudit(domain: string, country: string): AuditRecord | undefined {
@@ -216,29 +247,97 @@ export const store = {
 
   createAudit(domain: string, country: string, data: Lead): AuditRecord {
     const db = load();
+    const slim: Lead = {
+      ...structuredClone(data),
+      proof: data.proof ? data.proof.slice(0, 600) : undefined,
+    };
     const record: AuditRecord = {
       id: crypto.randomUUID(),
       domain,
       country,
       created: new Date().toISOString(),
-      data: structuredClone(data),
+      data: slim,
     };
     db.audits.push(record);
-    persist(db);
+    if (db.audits.length > MAX_AUDITS) {
+      db.audits = db.audits.slice(-MAX_AUDITS);
+    }
+    persist(db, false);
     return { ...record };
   },
 
   addResult(job: string, audit: string | null, data: Lead): ResultRecord {
     const db = load();
+    const slim: Lead = { ...structuredClone(data), proof: undefined };
     const record: ResultRecord = {
       id: crypto.randomUUID(),
       job,
       audit,
-      data: structuredClone(data),
+      data: slim,
     };
     db.results.push(record);
-    persist(db);
+    persist(db, true);
     return { ...record };
+  },
+
+  hydrateWorkspace(
+    owner: string,
+    payload: {
+      jobs: Job[];
+      rows: { job: string; data: Lead }[];
+      saved?: string[];
+      blocked?: string[];
+    },
+  ): number {
+    const db = load();
+    const wIdx = db.workspaces.findIndex((w) => w.id === owner);
+    if (wIdx === -1) return 0;
+
+    const existingJobIds = new Set(db.jobs.map((j) => j.id));
+    let addedJobs = 0;
+    const newlyAddedJobIds = new Set<string>();
+
+    for (const rawJob of payload.jobs.slice(0, 20)) {
+      if (!rawJob || typeof rawJob.id !== "string" || !/^[a-f0-9-]{36}$/.test(rawJob.id)) {
+        continue;
+      }
+      if (existingJobIds.has(rawJob.id)) continue;
+      if (rawJob.status === "Discovering" || rawJob.status === "Auditing") continue;
+      db.jobs.push({
+        ...rawJob,
+        owner,
+        progress: structuredClone(rawJob.progress),
+      });
+      existingJobIds.add(rawJob.id);
+      newlyAddedJobIds.add(rawJob.id);
+      addedJobs++;
+    }
+
+    for (const rawRow of payload.rows.slice(0, 600)) {
+      if (!rawRow || !newlyAddedJobIds.has(rawRow.job) || !rawRow.data?.domain) continue;
+      db.results.push({
+        id: crypto.randomUUID(),
+        job: rawRow.job,
+        audit: null,
+        data: { ...structuredClone(rawRow.data), proof: undefined },
+      });
+    }
+
+    const w = db.workspaces[wIdx];
+    let updatedWorkspace = false;
+    if (w.saved.length === 0 && Array.isArray(payload.saved) && payload.saved.length > 0) {
+      w.saved = [...new Set(payload.saved.filter((d) => typeof d === "string").slice(0, 200))];
+      updatedWorkspace = true;
+    }
+    if (w.blocked.length === 0 && Array.isArray(payload.blocked) && payload.blocked.length > 0) {
+      w.blocked = [...new Set(payload.blocked.filter((d) => typeof d === "string").slice(0, 200))];
+      updatedWorkspace = true;
+    }
+
+    if (addedJobs > 0 || updatedWorkspace) {
+      persist(db, true);
+    }
+    return addedJobs;
   },
 
   listWorkspaceRows(owner: string): { job: string; data: Lead }[] {

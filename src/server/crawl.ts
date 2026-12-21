@@ -48,19 +48,15 @@ export type DiscoverOptions = {
 const CONTACT_PROBE_PATHS = [
   "/contact",
   "/contact-us",
-  "/contactus",
   "/pages/contact",
   "/pages/contact-us",
   "/about",
   "/about-us",
   "/pages/about",
-  "/pages/about-us",
   "/support",
-  "/impressum",
-  "/kontakt",
 ];
 
-const MAX_PAGES_PER_DOMAIN = 12;
+const MAX_PAGES_PER_DOMAIN = 6;
 
 let cachedCcIndexId: { id: string; fetchedAt: number } | null = null;
 const CC_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -327,6 +323,8 @@ async function read(
   depth = 0,
   retry = 0,
   timeoutMs = 12000,
+  maxRetries = 1,
+  maxBytes = 5_000_000,
 ): Promise<Page> {
   if (
     depth > 4 ||
@@ -361,7 +359,7 @@ async function read(
         ? res.headers.location[0]
         : res.headers.location;
       p = {
-        html: res.body,
+        html: res.body.length > maxBytes ? res.body.slice(0, maxBytes) : res.body,
         status: res.status,
         ms: Date.now() - start,
         url: url.href,
@@ -389,8 +387,8 @@ async function read(
             r.setEncoding("utf8");
             r.on("data", (s) => {
               html += s;
-              if (html.length > 5_000_000) {
-                r.destroy(Error("Page exceeds 5MB size limit"));
+              if (html.length > maxBytes) {
+                r.destroy(Error(`Page exceeds ${Math.round(maxBytes / 1_000_000)}MB size limit`));
               }
             });
             r.on("error", reject);
@@ -413,24 +411,24 @@ async function read(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const retryable = /timeout|aborted|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(msg);
-    if (retryable && retry < 1) {
-      await sleep(800);
-      return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000));
+    if (retryable && retry < maxRetries) {
+      await sleep(700);
+      return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000), maxRetries, maxBytes);
     }
     if (/timeout|aborted|ETIMEDOUT/i.test(msg)) {
-      throw Error("Timed out after retry");
+      throw Error(maxRetries > 0 ? "Timed out after retry" : "Timed out");
     }
     throw err;
   }
 
-  if ([429, 502, 503, 504].includes(p.status) && retry < 1) {
-    await sleep(900);
-    return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000));
+  if ([429, 502, 503, 504].includes(p.status) && retry < maxRetries) {
+    await sleep(800);
+    return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000), maxRetries, maxBytes);
   }
   if (p.status >= 300 && p.status < 400 && p.location) {
     const nextUrl = new URL(p.location, url);
     if (nextUrl.protocol === "http:") nextUrl.protocol = "https:";
-    return read(nextUrl, domain, proxy, depth + 1, retry, timeoutMs);
+    return read(nextUrl, domain, proxy, depth + 1, retry, timeoutMs, maxRetries, maxBytes);
   }
   return p;
 }
@@ -440,8 +438,8 @@ async function archivedStore(domain: string) {
     const id = await getLatestCommonCrawlIndex();
     if (!id) return false;
     const res = await fetch(
-      `https://index.commoncrawl.org/${id}-index?url=${encodeURIComponent(domain)}/*&output=json&limit=50&fl=url`,
-      { signal: AbortSignal.timeout(4500) },
+      `https://index.commoncrawl.org/${id}-index?url=${encodeURIComponent(domain)}/*&output=json&limit=25&fl=url`,
+      { signal: AbortSignal.timeout(2500) },
     );
     return (
       res.ok && /\/(products?|collections?|shop|cart)\//i.test(await res.text())
@@ -596,12 +594,23 @@ export async function audit(
   const pages: Page[] = [home];
   let brokenCount = 0;
 
+  // Kick off sitemap & optional CC verification in parallel with contact subpages
+  const sitemap = new URL("/sitemap.xml", url);
+  const sitemapPromise = allowed(sitemap.href)
+    ? read(sitemap, b.domain, proxy, 0, 0, 6000, 0, 1_500_000).catch(() => null)
+    : Promise.resolve(null);
+  const ccCheckPromise = /shopify|store|e-?commerce|clothing|skincare/i.test(q)
+    ? archivedStore(b.domain)
+    : Promise.resolve(false);
+
+  const subpageDeadline = Date.now() + 12000;
   onStage?.(`Scanning ${orderedUrls.length + 1} pages`);
-  for (let i = 0; i < orderedUrls.length && pages.length < MAX_PAGES_PER_DOMAIN; i += 4) {
-    const chunk = orderedUrls.slice(i, i + 4);
+  for (let i = 0; i < orderedUrls.length && pages.length < MAX_PAGES_PER_DOMAIN; i += 3) {
+    if (Date.now() > subpageDeadline) break;
+    const chunk = orderedUrls.slice(i, i + 3);
     const fetched = await Promise.all(
       chunk.map((targetUrl) =>
-        read(new URL(targetUrl), b.domain, proxy).catch(() => null),
+        read(new URL(targetUrl), b.domain, proxy, 0, 0, 6000, 0, 1_500_000).catch(() => null),
       ),
     );
     for (const p of fetched) {
@@ -616,13 +625,18 @@ export async function audit(
         brokenCount++;
       }
     }
+    // Early exit once we have scanned key contact/about pages and found an email + socials
+    if (pages.length >= 3) {
+      const quick = extractContactsFromPages(
+        pages.map((p) => p.html),
+        b.domain,
+      );
+      if (quick.emails.length > 0 && quick.allSocials.length > 0) break;
+    }
   }
 
   onStage?.(`Extracting contacts (${pages.length} pages)`);
-  const sitemap = new URL("/sitemap.xml", url);
-  const map = allowed(sitemap.href)
-    ? await read(sitemap, b.domain, proxy).catch(() => null)
-    : null;
+  const [map, ccArchived] = await Promise.all([sitemapPromise, ccCheckPromise]);
 
   // --- Mutually exclusive, URL-anchored SEO findings aligned 1:1 with category sub-scores ---
   const findings: FindingDetail[] = [];
@@ -927,10 +941,13 @@ export async function audit(
   const issues = findings.map(formatFindingLine);
 
   // Extract clean, ranked contacts & social links across ALL crawled pages
+  const pageUrls = pages.map((p) => p.url);
   const contacts = extractContactsFromPages(
     pages.map((p) => p.html),
     b.domain,
   );
+  // Release multi-MB page HTML buffers immediately to keep RSS low on 512MB instances
+  pages.length = 0;
 
   // E-commerce storefront verification (rejects med spas / booking-only sites!)
   const strongCart = hasStrongCartSignals(html);
@@ -939,7 +956,7 @@ export async function audit(
   if (ecommerceOk) {
     checks.push("Storefront");
   }
-  if (/shopify|store|e-?commerce|clothing|skincare/i.test(q) && (await archivedStore(b.domain))) {
+  if (ccArchived) {
     checks.push("Common Crawl verified");
   }
 
@@ -970,7 +987,7 @@ export async function audit(
     proof: text.slice(0, 5000),
     categories,
     checks,
-    pages: pages.map((p) => p.url),
+    pages: pageUrls,
     auditedAt: new Date().toISOString(),
     proxyUsed: proxy ? proxy.label : "Direct",
   };

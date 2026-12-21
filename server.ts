@@ -65,7 +65,7 @@ async function startServer() {
   const app = express();
   app.set("trust proxy", 1);
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "1mb" }));
+  app.use(express.json({ limit: "3mb" }));
 
   app.get(["/health", "/api/health"], (_req, res) => {
     res.status(200).json({ status: "ok", service: "leadscope", timestamp: new Date().toISOString() });
@@ -285,6 +285,21 @@ async function startServer() {
         void run(job);
       });
       res.json({ id: job.id });
+      return;
+    }
+
+    if (b.action === "hydrate") {
+      const jobs = Array.isArray(b.jobs) ? b.jobs : [];
+      const rows = Array.isArray(b.rows) ? b.rows : [];
+      const saved = Array.isArray(b.saved) ? (b.saved as string[]) : undefined;
+      const blocked = Array.isArray(b.blocked) ? (b.blocked as string[]) : undefined;
+      const hydratedJobs = store.hydrateWorkspace(w.id, {
+        jobs,
+        rows,
+        saved,
+        blocked,
+      });
+      res.json({ ok: true, hydratedJobs });
       return;
     }
 

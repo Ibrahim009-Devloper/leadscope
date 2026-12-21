@@ -234,7 +234,7 @@ export async function run(j: JobRecord) {
                   flush("Auditing");
                   continue;
                 }
-              } else if (isTransient && attempt === 0) {
+              } else if (isTransient && attempt === 0 && !/after retry/i.test(msg)) {
                 worker.stage = "Retrying (18s timeout)";
                 pushActivity(
                   worker.id,
