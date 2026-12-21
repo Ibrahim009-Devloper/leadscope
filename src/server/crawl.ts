@@ -38,6 +38,7 @@ export type Candidate = {
 export type AuditOptions = {
   proxy?: ResolvedProxy | null;
   onStage?: (stage: string) => void;
+  timeoutMs?: number;
 };
 
 export type DiscoverOptions = {
@@ -325,6 +326,7 @@ async function read(
   proxy?: ResolvedProxy | null,
   depth = 0,
   retry = 0,
+  timeoutMs = 12000,
 ): Promise<Page> {
   if (
     depth > 4 ||
@@ -338,86 +340,97 @@ async function read(
   }
 
   const start = Date.now();
+  const reqHeaders = {
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    Accept: "text/html,text/plain,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+  };
   let p: Page & { location?: string };
 
-  if (proxy) {
-    const res = await httpsRequestViaProxy(
-      url.hostname,
-      `${url.pathname}${url.search}`,
-      {
-        "User-Agent":
-          "Mozilla/5.0 (compatible; LeadscopeBot/1.0; +https://leadscope.local)",
-        Accept: "text/html,text/plain,application/xml",
-      },
-      proxy,
-      9000,
-    );
-    const loc = Array.isArray(res.headers.location)
-      ? res.headers.location[0]
-      : res.headers.location;
-    p = {
-      html: res.body,
-      status: res.status,
-      ms: Date.now() - start,
-      url: url.href,
-      redirects: depth,
-      header: String(res.headers["x-robots-tag"] || ""),
-      location: loc,
-    };
-  } else {
-    const { address } = await lookup(url.hostname, { family: 4 });
-    if (ipaddr.parse(address).range() !== "unicast") {
-      throw Error("Non-public address");
-    }
-    p = await new Promise<Page & { location?: string }>((resolve, reject) => {
-      const req = get(
-        url,
-        {
-          agent: false,
-          family: 4,
-          lookup: (_, _opts, cb) => cb(null, address, 4),
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (compatible; LeadscopeBot/1.0; +https://leadscope.local)",
-            Accept: "text/html,text/plain,application/xml",
-          },
-          signal: AbortSignal.timeout(9000),
-        },
-        (r) => {
-          let html = "";
-          r.setEncoding("utf8");
-          r.on("data", (s) => {
-            html += s;
-            if (html.length > 2_500_000) {
-              r.destroy(Error("Page exceeds size limit"));
-            }
-          });
-          r.on("error", reject);
-          r.on("end", () =>
-            resolve({
-              html,
-              status: r.statusCode || 0,
-              ms: Date.now() - start,
-              url: url.href,
-              redirects: depth,
-              header: String(r.headers["x-robots-tag"] || ""),
-              location: r.headers.location,
-            }),
-          );
-        },
+  try {
+    if (proxy) {
+      const res = await httpsRequestViaProxy(
+        url.hostname,
+        `${url.pathname}${url.search}`,
+        reqHeaders,
+        proxy,
+        timeoutMs,
       );
-      req.on("error", reject);
-    });
+      const loc = Array.isArray(res.headers.location)
+        ? res.headers.location[0]
+        : res.headers.location;
+      p = {
+        html: res.body,
+        status: res.status,
+        ms: Date.now() - start,
+        url: url.href,
+        redirects: depth,
+        header: String(res.headers["x-robots-tag"] || ""),
+        location: loc,
+      };
+    } else {
+      const { address } = await lookup(url.hostname, { family: 4 });
+      if (ipaddr.parse(address).range() !== "unicast") {
+        throw Error("Non-public address");
+      }
+      p = await new Promise<Page & { location?: string }>((resolve, reject) => {
+        const req = get(
+          url,
+          {
+            agent: false,
+            family: 4,
+            lookup: (_, _opts, cb) => cb(null, address, 4),
+            headers: reqHeaders,
+            signal: AbortSignal.timeout(timeoutMs),
+          },
+          (r) => {
+            let html = "";
+            r.setEncoding("utf8");
+            r.on("data", (s) => {
+              html += s;
+              if (html.length > 5_000_000) {
+                r.destroy(Error("Page exceeds 5MB size limit"));
+              }
+            });
+            r.on("error", reject);
+            r.on("end", () =>
+              resolve({
+                html,
+                status: r.statusCode || 0,
+                ms: Date.now() - start,
+                url: url.href,
+                redirects: depth,
+                header: String(r.headers["x-robots-tag"] || ""),
+                location: r.headers.location,
+              }),
+            );
+          },
+        );
+        req.on("error", reject);
+      });
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const retryable = /timeout|aborted|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(msg);
+    if (retryable && retry < 1) {
+      await sleep(800);
+      return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000));
+    }
+    if (/timeout|aborted|ETIMEDOUT/i.test(msg)) {
+      throw Error("Timed out after retry");
+    }
+    throw err;
   }
 
-  if ([429, 503].includes(p.status) && retry < 1) {
+  if ([429, 502, 503, 504].includes(p.status) && retry < 1) {
     await sleep(900);
-    return read(url, domain, proxy, depth, retry + 1);
+    return read(url, domain, proxy, depth, retry + 1, Math.max(timeoutMs, 18000));
   }
   if (p.status >= 300 && p.status < 400 && p.location) {
     const nextUrl = new URL(p.location, url);
     if (nextUrl.protocol === "http:") nextUrl.protocol = "https:";
-    return read(nextUrl, domain, proxy, depth + 1, retry);
+    return read(nextUrl, domain, proxy, depth + 1, retry, timeoutMs);
   }
   return p;
 }
@@ -479,26 +492,28 @@ export async function audit(
   q: string,
   options: AuditOptions = {},
 ): Promise<Lead> {
-  const { proxy, onStage } = options;
+  const { proxy, onStage, timeoutMs = 12000 } = options;
   const origin = "https://" + b.host;
   const root = new URL(origin);
   const rootDomain = getRootDomain(b.domain);
 
   onStage?.("Checking robots.txt");
-  const r = await read(new URL("/robots.txt", root), b.domain, proxy);
-  if (![200, 404, 410].includes(r.status)) throw Error("Robots unavailable");
+  const r = await read(new URL("/robots.txt", root), b.domain, proxy, 0, 0, timeoutMs);
+  if (![200, 404, 410].includes(r.status)) throw Error(`Robots HTTP ${r.status}`);
   const rules = robots(origin + "/robots.txt", r.status === 200 ? r.html : "");
   const allowed = (u: string) => rules.isAllowed(u, "LeadscopeBot") !== false;
-  if (!allowed(root.href)) throw Error("Robots exclusion");
+  if (!allowed(root.href)) throw Error("Blocked by robots.txt");
 
   onStage?.("Reading homepage");
-  const home = await read(root, b.domain, proxy);
-  if (
-    home.status !== 200 ||
-    !/<(body|html)/i.test(home.html) ||
-    /captcha challenge|just a moment\.\.\.|verify you are human/i.test(home.html)
-  ) {
-    throw Error("Homepage blocked or unavailable");
+  const home = await read(root, b.domain, proxy, 0, 0, timeoutMs);
+  if (home.status !== 200) {
+    throw Error(`Homepage HTTP ${home.status}`);
+  }
+  if (!/<(body|html)/i.test(home.html)) {
+    throw Error("Non-HTML homepage response");
+  }
+  if (/captcha challenge|just a moment\.\.\.|verify you are human/i.test(home.html)) {
+    throw Error("Bot challenge / CAPTCHA");
   }
 
   const analyze = (p: Page) => analyzeHtml(p.html, p.url, p.status, p.ms);

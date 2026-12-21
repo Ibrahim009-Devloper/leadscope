@@ -68,7 +68,44 @@ export type Lead = {
   pages?: string[];
   auditedAt?: string;
   proxyUsed?: string;
+  failureReason?: string;
 };
+
+export type LeadTier = "qualified" | "pitch" | "healthy" | "uncertain" | "unknown";
+
+export function formatTierLabel(status?: string): string {
+  switch ((status || "").toLowerCase()) {
+    case "qualified":
+      return "Qualified";
+    case "pitch":
+      return "Worth pitching";
+    case "healthy":
+      return "Healthy";
+    case "uncertain":
+      return "Uncertain";
+    case "unknown":
+      return "Failed";
+    default:
+      return status ? status[0].toUpperCase() + status.slice(1) : "Unknown";
+  }
+}
+
+export function classifyLeadTier(
+  lead: Pick<Lead, "score" | "critical" | "findings" | "issues">,
+  threshold: number,
+  isStorefront: boolean,
+  isRegionOk: boolean,
+  isRelevant: boolean,
+): LeadTier {
+  if (lead.score === null || typeof lead.score !== "number") return "unknown";
+  if (!isStorefront || !isRegionOk || !isRelevant) return "uncertain";
+  const realFindings = lead.findings
+    ? lead.findings.filter((f) => f.severity === "critical" || f.severity === "warning").length
+    : lead.issues.length;
+  if (lead.score < threshold || lead.critical >= 2) return "qualified";
+  if (lead.score <= 75 && realFindings >= 2) return "pitch";
+  return "healthy";
+}
 
 export type WorkerState = {
   id: number;

@@ -97,3 +97,27 @@ test("sanitizeCsvCell guards against formula injection", () => {
   assert.ok(csv.includes("Instagram"));
   assert.ok(csv.includes("Oak & Ember"));
 });
+
+test("buildExportRows strips mailtoinfo@ prefixes, dedupes, formats Worth pitching, and preserves failureReason", () => {
+  const herbivore: Lead = {
+    ...sampleLead,
+    domain: "herbivorebotanicals.com",
+    name: "Herbivore Botanicals",
+    score: 71,
+    status: "pitch",
+    email: "mailtoinfo@herbivorebotanicals.com, info@herbivorebotanicals.com",
+  };
+  const timeoutLead: Lead = {
+    ...failedLead,
+    domain: "tatcha.com",
+    name: "Tatcha",
+    issues: ["Timed out after retry"],
+    failureReason: "Timed out after retry",
+  };
+  const rows = buildExportRows([herbivore, timeoutLead], true);
+  assert.equal(rows[0].email, "info@herbivorebotanicals.com");
+  assert.equal(rows[0].status, "Worth pitching");
+  assert.equal(rows[1].status, "Failed (Not audited)");
+  assert.equal(rows[1].issues, "Timed out after retry");
+});
+

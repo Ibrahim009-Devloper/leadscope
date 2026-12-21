@@ -361,7 +361,7 @@ export function cleanEmail(raw: string, siteDomain?: string): string | null {
     // Keep original if malformed URI encoding
   }
   let email = decoded
-    .replace(/^mailto:/i, "")
+    .replace(/^mailto\s*:?\s*(?=[a-z0-9._%+-]+@)/i, "")
     .split("?")[0]
     .split("#")[0]
     .trim()
@@ -369,6 +369,8 @@ export function cleanEmail(raw: string, siteDomain?: string): string | null {
 
   // Strip escaped prefix artifacts like "u003einfo@foo.com", "20info@foo.com", "3einfo@foo.com"
   email = email.replace(/^(u003[ce]|u002[027]|x20|x3[ce]|20|3e|3c|0a|0d)/i, "");
+  // Strip glued mailto prefix without colon (e.g. "mailtoinfo@herbivorebotanicals.com")
+  email = email.replace(/^(?:mailto:?)+(?=[a-z0-9._%+-]{2,}@)/i, "");
   // Strip glued phone numbers / digits directly before local part (e.g. "718-366-3540info@honeycosmetic.com")
   email = email.replace(/^(?:\+?\d[\d\s().-]{6,})(?=[a-z][a-z0-9._%+-]*@)/i, "");
   email = email.replace(/^[<("'\[\\\/\s:;,]+|[>)"'\]\\\/\s:;,!.]+$/g, "");
@@ -378,9 +380,9 @@ export function cleanEmail(raw: string, siteDomain?: string): string | null {
     // Fall back to matching inside noisy string only if clean boundary follows
     const inner = email.match(/(?:^|[^a-z0-9._%+-])([a-z][a-z0-9._%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,14})(?:$|[^a-z0-9])/i);
     if (!inner) return null;
-    email = inner[1].toLowerCase();
+    email = inner[1].toLowerCase().replace(/^(?:mailto:?)+(?=[a-z0-9._%+-]{2,}@)/i, "");
   } else {
-    email = embedded[0].toLowerCase();
+    email = embedded[0].toLowerCase().replace(/^(?:mailto:?)+(?=[a-z0-9._%+-]{2,}@)/i, "");
   }
 
   if (email.length < 6 || email.length > 100) return null;

@@ -6,7 +6,7 @@ import {
   getProxyForWorker,
   recordProxyOutcome,
 } from "./proxy-manager";
-import type { ActivityEvent, Lead, WorkerState } from "@/model";
+import { classifyLeadTier, type ActivityEvent, type Lead, type WorkerState } from "@/model";
 
 export const WORKER_COUNT = 10;
 
@@ -197,12 +197,13 @@ export async function run(j: JobRecord) {
           data = cached.data;
           worker.stage = "Loaded from cache";
         } else {
-          // Try assigned proxy, failover once to another ready proxy, then direct if proxy failed
+          // Retry once with a longer timeout on transient errors (and failover proxy if present)
           let lastError: unknown;
           for (let attempt = 0; attempt < 2; attempt++) {
             try {
               data = await audit(b, j.query, {
                 proxy,
+                timeoutMs: attempt === 0 ? 12000 : 18000,
                 onStage: (stage) => {
                   worker.stage = stage;
                   flush("Auditing");
@@ -213,26 +214,36 @@ export async function run(j: JobRecord) {
             } catch (err) {
               lastError = err;
               const msg = err instanceof Error ? err.message : "Request failed";
+              const isTransient =
+                /timeout|timed out|429|502|503|504|407|ECONN|ENOTFOUND|socket|Proxy/i.test(msg);
               if (proxy) {
-                const isProxyError =
-                  /Proxy|407|429|timed out|ECONN|ENOTFOUND|socket/i.test(msg);
                 recordProxyOutcome(proxy.id, false, msg);
-                if (isProxyError && attempt === 0) {
+                if (isTransient && attempt === 0) {
                   excludedProxies.add(proxy.id);
                   proxy = getProxyForWorker(worker.id, excludedProxies);
                   worker.proxyLabel = proxy ? proxy.label : "Direct";
                   worker.stage = proxy
                     ? `Failover → ${proxy.label}`
-                    : "Retrying direct";
+                    : "Retrying direct (18s)";
                   pushActivity(
                     worker.id,
                     b.domain,
                     "info",
-                    `Proxy switched to ${worker.proxyLabel}`,
+                    `Retry via ${worker.proxyLabel}: ${msg}`,
                   );
                   flush("Auditing");
                   continue;
                 }
+              } else if (isTransient && attempt === 0) {
+                worker.stage = "Retrying (18s timeout)";
+                pushActivity(
+                  worker.id,
+                  b.domain,
+                  "info",
+                  `Retrying ${b.domain} with longer timeout (${msg})`,
+                );
+                flush("Auditing");
+                continue;
               }
               break;
             }
@@ -245,19 +256,22 @@ export async function run(j: JobRecord) {
           } else {
             p.failed++;
             worker.failed++;
+            const rawMsg = lastError instanceof Error ? lastError.message : "";
             const msg =
-              lastError instanceof Error &&
-              /^(Homepage|Robots|Insufficient|Page exceeds|Unsupported|Proxy)/.test(
-                lastError.message,
+              /^(Homepage|Robots|Blocked by robots|Bot challenge|Non-HTML|Insufficient|Page exceeds|Unsupported|Proxy|Timed out)/.test(
+                rawMsg,
               )
-                ? lastError.message
-                : "Connection failed or timed out";
+                ? rawMsg
+                : rawMsg
+                  ? `Connection failed: ${rawMsg.slice(0, 60)}`
+                  : "Connection failed or timed out";
             store.addResult(j.id, null, {
               ...b,
               website: `https://${b.host}`,
               niche: j.query,
               platform: "N/A",
               issues: [msg],
+              failureReason: msg,
               score: null,
               status: "unknown",
               critical: 0,
@@ -284,13 +298,13 @@ export async function run(j: JobRecord) {
         const isRegionOk = Boolean(data.checks?.includes("Region verified"));
         const isRelevant = matches(j.query, data, b.tags);
 
-        const status =
-          !isStorefront || !isRegionOk || !isRelevant
-            ? "uncertain"
-            : data.score !== null &&
-                (data.score < j.threshold || data.critical >= 2)
-              ? "qualified"
-              : "healthy";
+        const status = classifyLeadTier(
+          data,
+          j.threshold,
+          isStorefront,
+          isRegionOk,
+          isRelevant,
+        );
 
         data = {
           ...data,

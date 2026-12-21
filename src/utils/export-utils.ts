@@ -1,4 +1,4 @@
-import { country, type Lead, type SocialLinks } from "../model";
+import { country, formatTierLabel, type Lead, type SocialLinks } from "../model";
 
 export type SocialColumns = {
   instagram: string;
@@ -98,7 +98,8 @@ export function splitCleanEmails(raw?: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const part of raw.split(/[,;\n]+/)) {
-    const clean = part.trim().toLowerCase();
+    let clean = part.trim().toLowerCase();
+    clean = clean.replace(/^(?:mailto(?::|%3a)?\s*)+(?=[a-z0-9._%+-]{2,}@)/i, "");
     if (!clean || !SIMPLE_EMAIL_RE.test(clean)) continue;
     if (BAD_EMAIL_SUFFIX_RE.test(clean)) continue;
     if (!seen.has(clean)) {
@@ -265,9 +266,7 @@ export function buildExportRows(leads: Lead[], includeFailed = false): ExportRow
     const isAudited = l.score !== null && typeof l.score === "number";
     const statusLabel = !isAudited
       ? "Failed (Not audited)"
-      : l.status
-        ? l.status[0].toUpperCase() + l.status.slice(1)
-        : "Audited";
+      : formatTierLabel(l.status);
     const findingLines =
       l.findings && l.findings.length > 0
         ? l.findings.map(
@@ -297,7 +296,9 @@ export function buildExportRows(leads: Lead[], includeFailed = false): ExportRow
       status: statusLabel,
       score: isAudited ? l.score : null,
       critical: isAudited ? l.critical ?? 0 : 0,
-      issues: isAudited ? findingLines.join("\n") : "Audit failed or blocked",
+      issues: isAudited
+        ? findingLines.join("\n")
+        : l.failureReason || l.issues?.[0] || "Audit failed or timed out",
       crawlability: l.categories?.Crawlability ?? null,
       onPageSeo: l.categories?.["On-page SEO"] ?? null,
       technical: l.categories?.Technical ?? null,

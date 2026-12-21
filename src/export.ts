@@ -47,8 +47,9 @@ function scoreStyle(score: number | null) {
 function statusStyle(status: string) {
   const s = status.toLowerCase();
   if (s === "qualified") return { bg: PALETTE.greenBg, fg: PALETTE.greenText };
+  if (s === "worth pitching" || s === "pitch") return { bg: PALETTE.amberBg, fg: PALETTE.amberText };
   if (s === "healthy") return { bg: PALETTE.blueBg, fg: PALETTE.blueText };
-  if (s === "uncertain") return { bg: PALETTE.amberBg, fg: PALETTE.amberText };
+  if (s === "uncertain") return { bg: PALETTE.orangeBg, fg: PALETTE.orangeText };
   return { bg: PALETTE.grayBg, fg: PALETTE.grayText };
 }
 

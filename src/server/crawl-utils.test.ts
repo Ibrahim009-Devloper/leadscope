@@ -15,6 +15,7 @@ import {
   normalizeDomain,
 } from "./crawl-utils";
 import { countRealH1Tags } from "./crawl";
+import { classifyLeadTier } from "../model";
 
 test("normalizeDomain strips protocol, www, path, query, and port", () => {
   assert.equal(normalizeDomain("https://www.Example.COM:8080/shop?a=1#top"), "example.com");
@@ -201,3 +202,76 @@ test("QA regressions: countRealH1Tags detects real H1 while ignoring script/temp
   `;
   assert.equal(countRealH1Tags(html), 1);
 });
+
+test("QA regressions: strips glued mailto prefixes and deduplicates after cleaning", () => {
+  assert.equal(
+    cleanEmail("mailtoinfo@herbivorebotanicals.com", "herbivorebotanicals.com"),
+    "info@herbivorebotanicals.com",
+  );
+  assert.equal(
+    cleanEmail("mailto%3Ainfo@herbivorebotanicals.com", "herbivorebotanicals.com"),
+    "info@herbivorebotanicals.com",
+  );
+  // Legitimate mailbox named "mailto" is preserved
+  assert.equal(cleanEmail("mailto@brand.co", "brand.co"), "mailto@brand.co");
+
+  const html = `
+    <html><body>
+      <a href="mailto:info@herbivorebotanicals.com">Email</a>
+      <p>mailtoinfo@herbivorebotanicals.com</p>
+      <p>mailto:info@herbivorebotanicals.com</p>
+    </body></html>
+  `;
+  const result = extractContactsFromPages([html], "herbivorebotanicals.com");
+  assert.deepEqual(result.emails, ["info@herbivorebotanicals.com"]);
+});
+
+test("QA regressions: classifyLeadTier separates Qualified, Worth pitching, Healthy, Uncertain, and Failed", () => {
+  const warningFindings = [
+    {
+      title: "Missing H1",
+      severity: "warning" as const,
+      category: "On-page SEO" as const,
+      url: "https://shop.example/",
+      measured: "0",
+      threshold: "1",
+    },
+    {
+      title: "Images missing alt text",
+      severity: "warning" as const,
+      category: "On-page SEO" as const,
+      url: "https://shop.example/",
+      measured: "5",
+      threshold: "0",
+    },
+  ];
+  assert.equal(
+    classifyLeadTier({ score: 54, critical: 1, findings: warningFindings, issues: ["a"] }, 60, true, true, true),
+    "qualified",
+  );
+  assert.equal(
+    classifyLeadTier({ score: 71, critical: 2, findings: warningFindings, issues: ["a"] }, 60, true, true, true),
+    "qualified",
+  );
+  assert.equal(
+    classifyLeadTier({ score: 71, critical: 0, findings: warningFindings, issues: ["a", "b"] }, 60, true, true, true),
+    "pitch",
+  );
+  assert.equal(
+    classifyLeadTier({ score: 71, critical: 0, findings: [warningFindings[0]], issues: ["a"] }, 60, true, true, true),
+    "healthy",
+  );
+  assert.equal(
+    classifyLeadTier({ score: 82, critical: 0, findings: warningFindings, issues: ["a", "b"] }, 60, true, true, true),
+    "healthy",
+  );
+  assert.equal(
+    classifyLeadTier({ score: 65, critical: 0, findings: warningFindings, issues: ["a"] }, 60, false, true, true),
+    "uncertain",
+  );
+  assert.equal(
+    classifyLeadTier({ score: null, critical: 0, findings: [], issues: ["Timed out after retry"] }, 60, false, false, false),
+    "unknown",
+  );
+});
+

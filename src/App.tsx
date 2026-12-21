@@ -50,6 +50,7 @@ import {
   regions,
   demo,
   country,
+  formatTierLabel,
 } from "@/model";
 import { Cards, SymbolMark, Brand, Place, Platform, Score } from "./visuals";
 import { download } from "./export";
@@ -340,10 +341,11 @@ function LeadscopeWorkspace() {
         excludedFailedCount > 0
           ? `, ${excludedFailedCount} failed excluded`
           : "";
+      const unit = includeFailed ? "lead" : "audited lead";
       T(
         xlsx
-          ? `Excel report downloaded (${exportedCount} audited lead${exportedCount === 1 ? "" : "s"}${excludedSuffix})`
-          : `CSV exported (${exportedCount} audited lead${exportedCount === 1 ? "" : "s"}${excludedSuffix})`,
+          ? `Excel report downloaded (${exportedCount} ${unit}${exportedCount === 1 ? "" : "s"}${excludedSuffix})`
+          : `CSV exported (${exportedCount} ${unit}${exportedCount === 1 ? "" : "s"}${excludedSuffix})`,
       );
     } catch {
       E("Export failed. Please try again.");
@@ -457,6 +459,9 @@ function LeadscopeWorkspace() {
   })();
   const elapsedLabel = `${String(Math.floor(elapsedSec / 60)).padStart(2, "0")}:${String(elapsedSec % 60).padStart(2, "0")}`;
   const auditedBase = base.filter((l) => l.score !== null && typeof l.score === "number");
+  const failedBase = base.filter((l) => l.score === null || typeof l.score !== "number");
+  const pitchCount = base.filter((l) => l.status === "pitch").length;
+  const healthyCount = base.filter((l) => l.status === "healthy").length;
   const liveEmails =
     p.emailsFound !== undefined
       ? p.emailsFound
@@ -733,8 +738,8 @@ function LeadscopeWorkspace() {
                 {isJobRunning
                   ? current.status === "Discovering"
                     ? "Searching Common Crawl index and preparing 10 parallel workers..."
-                    : `Crawling homepage, contact, about & support pages across 10 workers · ${p.audited} of ${p.discovered || current.target} audited`
-                  : `${p.qualified} of ${current.target} qualified · ${p.audited} audited · ${liveEmails} with email · ${livePhones} with phone · ${liveSocials} with socials`}
+                    : `Crawling homepage, contact, about & support pages across 10 workers · ${auditedBase.length} of ${p.discovered || current.target} audited`
+                  : `${auditedBase.length} audited${failedBase.length > 0 ? ` + ${failedBase.length} failed` : ""} · ${qualified.length} qualified · ${pitchCount} worth pitching · ${healthyCount} healthy · ${liveEmails} with email · ${livePhones} with phone · ${liveSocials} with socials`}
               </p>
               <div className="job-bar" role="progressbar" aria-valuenow={progressVal} aria-valuemax={progressMax}>
                 <div
@@ -847,11 +852,14 @@ function LeadscopeWorkspace() {
                       value={filters[5]}
                       onChange={(e) => change(5, e.target.value)}
                     >
-                      {["all", "qualified", "healthy", "uncertain", "unknown"].map(
+                      {["all", "qualified", "pitch", "healthy", "uncertain", "unknown"].map(
                         (x) => (
                           <option key={x} value={x}>
-                            {x === "all" ? "All results" : x[0].toUpperCase() + x.slice(1)} (
-                            {x === "all" ? base.length : base.filter((l) => l.status === x).length})
+                            {x === "all"
+                              ? failedBase.length > 0
+                                ? `All results (${auditedBase.length} audited + ${failedBase.length} failed)`
+                                : `All results (${auditedBase.length} audited)`
+                              : `${formatTierLabel(x)} (${base.filter((l) => l.status === x).length})`}
                           </option>
                         ),
                       )}
@@ -1062,14 +1070,21 @@ function LeadscopeWorkspace() {
                             <Brand l={l} />
                             <span>
                               <b>{l.name}</b>
-                              <small>
-                                {l.domain}
-                                {l.storeSize && formatStoreSize(l.storeSize) ? (
-                                  <span className={`size-badge size-${l.storeSize}`}>
-                                    {formatStoreSize(l.storeSize)}
-                                  </span>
-                                ) : null}
-                              </small>
+                              <small>{l.domain}</small>
+                              {(l.logo == null || (l.storeSize && formatStoreSize(l.storeSize))) && (
+                                <div className="biz-badges">
+                                  {l.logo == null ? (
+                                    <span className={`tier-badge tier-${l.status}`}>
+                                      {formatTierLabel(l.status)}
+                                    </span>
+                                  ) : null}
+                                  {l.storeSize && formatStoreSize(l.storeSize) ? (
+                                    <span className={`size-badge size-${l.storeSize}`}>
+                                      {formatStoreSize(l.storeSize)}
+                                    </span>
+                                  ) : null}
+                                </div>
+                              )}
                             </span>
                           </button>
                         </td>
@@ -1084,12 +1099,36 @@ function LeadscopeWorkspace() {
                         </td>
                         <td>
                           <div className="issue">
-                            <span>{l.issues[0] || "None detected"}</span>
-                            {l.issues.length > 1 && (
-                              <small title={l.issues.slice(1).join(", ")}>
-                                +{l.issues.length - 1}
-                              </small>
-                            )}
+                            {l.score === null ? (
+                              <span
+                                className="issue-fail"
+                                title={l.failureReason || l.issues[0] || "Audit failed"}
+                              >
+                                {l.failureReason || l.issues[0] || "Audit failed"}
+                              </span>
+                            ) : (() => {
+                              const firstFinding = l.findings && l.findings.length > 0 ? l.findings[0] : null;
+                              const label = firstFinding
+                                ? firstFinding.title
+                                : (l.issues[0] || "None detected")
+                                    .replace(/^\[[^\]]+\]\s*/, "")
+                                    .replace(/\s*\([^)]*\)$/, "");
+                              const tooltip = firstFinding
+                                ? `${firstFinding.url} | ${firstFinding.measured}, target: ${firstFinding.threshold}`
+                                : l.issues[0] || "";
+                              const extraCount = l.findings ? l.findings.length - 1 : l.issues.length - 1;
+                              const extraTitle = l.findings
+                                ? l.findings.slice(1).map((f) => f.title).join(", ")
+                                : l.issues.slice(1).join(", ");
+                              return (
+                                <>
+                                  <span title={tooltip}>{label}</span>
+                                  {extraCount > 0 && (
+                                    <small title={extraTitle}>+{extraCount}</small>
+                                  )}
+                                </>
+                              );
+                            })()}
                           </div>
                         </td>
                         <td>
@@ -1194,7 +1233,18 @@ function LeadscopeWorkspace() {
                     </small>
                   </div>
                   <span className="right" />
-                  {j.progress.qualified} / {j.target} · {j.status}
+                  {j.id === "demo"
+                    ? `${j.progress.qualified} / ${j.target} · ${j.status}`
+                    : (() => {
+                        const jRows = state.rows
+                          .filter((r) => r.job === j.id)
+                          .map((r) => r.data);
+                        const q = jRows.filter((r) => r.status === "qualified").length;
+                        const pi = jRows.filter((r) => r.status === "pitch").length;
+                        const au = jRows.filter((r) => r.score !== null).length;
+                        const fa = jRows.length - au;
+                        return `${q} qualified${pi > 0 ? ` · ${pi} pitch` : ""} · ${au} audited${fa > 0 ? ` + ${fa} failed` : ""} · ${j.status}`;
+                      })()}
                   <ChevronRight size={17} />
                 </button>
               ))}
@@ -1628,6 +1678,11 @@ function LeadscopeWorkspace() {
                 <div className="row">
                   <Place code={lead.country} />
                   <Platform name={lead.platform} />
+                  {lead.logo == null ? (
+                    <span className={`tier-badge tier-${lead.status}`}>
+                      {formatTierLabel(lead.status)}
+                    </span>
+                  ) : null}
                   {lead.storeSize && formatStoreSize(lead.storeSize) ? (
                     <span className={`size-badge size-${lead.storeSize}`}>
                       {formatStoreSize(lead.storeSize)} store
@@ -1636,10 +1691,17 @@ function LeadscopeWorkspace() {
                 </div>
                 <h3>
                   {lead.score === null
-                    ? "Audit unavailable"
+                    ? "Audit failed"
                     : `SEO findings · ${lead.critical} critical (${lead.findings?.length ?? lead.issues.length} total)`}
                 </h3>
-                {lead.findings && lead.findings.length > 0 ? (
+                {lead.score === null ? (
+                  <div className="finding-card finding-fail">
+                    <div className="finding-head">
+                      <b>{lead.failureReason || lead.issues[0] || "Audit failed or timed out"}</b>
+                      <span className="f-sev sev-critical">Failed</span>
+                    </div>
+                  </div>
+                ) : lead.findings && lead.findings.length > 0 ? (
                   lead.findings.map((f, i) => (
                     <div className="finding-card" key={`${f.title}-${i}`}>
                       <div className="finding-head">
@@ -1930,66 +1992,32 @@ function LeadscopeWorkspace() {
             )}
             {modal === "Terms of use" && (
               <>
-                <small>Effective date: December 20, 2026</small>
-                <h3>1. Service scope</h3>
                 <p>
-                  Leadscope is a free, open workspace for discovering publicly
-                  accessible e-commerce storefronts via Common Crawl and
-                  running automated homepage SEO audits and public contact
-                  extraction. Leadscope does not require accounts or sell paid
-                  subscriptions in this app.
+                  Leadscope analyzes publicly accessible e-commerce websites
+                  discovered via Common Crawl for SEO health auditing and
+                  contact research. You are responsible for complying with
+                  applicable outreach, anti-spam, and website terms laws in your
+                  jurisdiction.
                 </p>
-                <h3>2. Responsible outreach</h3>
                 <p>
-                  You are responsible for complying with applicable email,
-                  privacy, anti-spam, and website terms laws (such as GDPR,
-                  PECR, and CAN-SPAM) before contacting any business listed in
-                  exported reports.
-                </p>
-                <h3>3. Data accuracy & availability</h3>
-                <p>
-                  Automated SEO scores and extracted contact details are
-                  provided as-is without warranty. Always review findings and
-                  verify contact addresses manually before outreach.
-                </p>
-                <h3>4. Suppressions & takedowns</h3>
-                <p>
-                  Use the Suppression list to exclude any domain from future
-                  searches and revoke any previously generated shareable report
-                  links.
+                  Audit results are provided as-is without warranty. Always
+                  verify findings and contact addresses before sending outreach.
                 </p>
               </>
             )}
             {modal === "Privacy notice" && (
               <>
-                <small>Effective date: December 20, 2026</small>
-                <h3>1. Workspace cookie</h3>
                 <p>
-                  Leadscope uses an anonymous browser cookie solely to keep
-                  your search history, saved leads, and suppression list
-                  separated per guest workspace. Clearing cookies disconnects
-                  that workspace.
+                  Guest workspaces are identified by an anonymous browser cookie
+                  to keep your search history, saved leads, and suppression list
+                  separated. Proxy credentials and optional API keys are
+                  encrypted server-side with AES-256-GCM and never returned in
+                  plaintext.
                 </p>
-                <h3>2. Stored data & security</h3>
                 <p>
-                  Only publicly accessible business details (domain, SEO audit
-                  metrics, public business email, phone, and social links) are
-                  stored. Optional DataForSEO API keys and Webshare proxy
-                  credentials are encrypted at rest with AES-256-GCM and never
-                  returned to the browser in plaintext.
-                </p>
-                <h3>3. Third-party lookups</h3>
-                <p>
-                  Searches query the public Common Crawl index and audited
-                  storefronts directly (or via proxies you add). Optional
-                  shareable reports can request Google PageSpeed Insights and
-                  Open PageRank metrics when configured on the server.
-                </p>
-                <h3>4. Deletion</h3>
-                <p>
-                  Suppressing a domain hides it from your results and revokes
-                  shared reports. You can remove any saved proxy credentials at
-                  any time from the Proxies page.
+                  No personal user profile is required. Leadscope only stores
+                  public business contact details extracted from audited store
+                  pages.
                 </p>
               </>
             )}
@@ -2006,24 +2034,6 @@ export default function App() {
   if (pathname.startsWith("/report/")) {
     const id = pathname.slice("/report/".length).replace(/\/+$/, "");
     return <ReportPage id={id} />;
-  }
-  if (pathname !== "/" && pathname !== "/index.html") {
-    return (
-      <main className="report report-404">
-        <header>
-          <b>Leadscope</b>
-          <a href="/">Back to explorer</a>
-        </header>
-        <p className="report-code">404</p>
-        <h1>Page not found</h1>
-        <p>The page &ldquo;{pathname}&rdquo; does not exist in Leadscope.</p>
-        <div className="row" style={{ justifyContent: "flex-start", marginTop: 18 }}>
-          <a className="report-cta" href="/">
-            Return to Lead explorer
-          </a>
-        </div>
-      </main>
-    );
   }
   return <LeadscopeWorkspace />;
 }
