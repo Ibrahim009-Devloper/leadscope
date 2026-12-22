@@ -97,3 +97,52 @@ test("mergeWorkspaceState prefers authoritative server state when jobs already e
   assert.deepEqual(merged.saved, []);
   assert.equal(missingOnServer, null);
 });
+
+test("mergeWorkspaceState marks mid-run jobs as Interrupted (never Completed) after server restart", () => {
+  const ukId = "44444444-4444-4444-8444-444444444444";
+  const runningJob: Job = {
+    ...makeJob(ukId, "Shopify clothing stores", "Auditing"),
+    progress: {
+      audited: 9,
+      discovered: 15,
+      failed: 0,
+      qualified: 0,
+      cached: 0,
+      scraped: 9,
+      workers: [
+        {
+          id: 1,
+          status: "working",
+          domain: "finisterre.com",
+          stage: "Scanning",
+          proxyLabel: "Direct",
+          completed: 3,
+          failed: 0,
+          pagesScanned: 12,
+        },
+      ],
+    },
+  };
+  const local: WorkspaceState = {
+    saved: [],
+    blocked: [],
+    balance: null,
+    ready: true,
+    jobs: [runningJob],
+    rows: [{ job: ukId, data: makeLead("uskees.com") }],
+  };
+  const freshServer: WorkspaceState = {
+    saved: [],
+    blocked: [],
+    balance: null,
+    ready: true,
+    jobs: [],
+    rows: [],
+  };
+
+  const { merged } = mergeWorkspaceState(freshServer, local);
+  assert.equal(merged.jobs[0].status, "Interrupted");
+  assert.equal(merged.rows.length, 1);
+  assert.equal(merged.jobs[0].progress.workers?.[0].status, "error");
+  assert.match(merged.jobs[0].progress.note || "", /interrupted/i);
+});

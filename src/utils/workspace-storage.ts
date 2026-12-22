@@ -39,15 +39,19 @@ export function mergeWorkspaceState(
     const recoveredJob: Job = wasRunning
       ? {
           ...lj,
-          status: localJobRows.length > 0 ? "Completed" : "Failed",
+          status: "Interrupted",
           progress: {
             ...lj.progress,
             finishedAt: lj.progress.finishedAt || new Date().toISOString(),
+            workers: (lj.progress.workers || []).map((w) =>
+              w.status === "working"
+                ? { ...w, status: "error", stage: "Interrupted by restart" }
+                : w,
+            ),
             note:
-              lj.progress.note ||
-              (localJobRows.length > 0
-                ? "Recovered partial results after server restart."
-                : "Search interrupted by server restart."),
+              localJobRows.length > 0
+                ? `Search interrupted by server restart (${localJobRows.length} partial results kept). Start a new search for a complete run.`
+                : "Search interrupted by server restart before results were saved.",
           },
         }
       : lj;

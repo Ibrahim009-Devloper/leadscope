@@ -1,4 +1,4 @@
-import { load } from "cheerio";
+import { Parser } from "htmlparser2";
 import type { Lead, SocialLinks, StoreSize } from "@/model";
 
 const aliases: Record<string, string> = {
@@ -601,18 +601,76 @@ function rankEmail(email: string, siteDomain?: string): number {
   return score;
 }
 
-export function extractContactsFromPages(
-  pages: string[],
-  siteDomain?: string,
-): {
-  emails: string[];
-  phones: string[];
-  socialLinks: SocialLinks;
-  allSocials: string[];
-} {
-  const emails = new Set<string>();
-  const phones = new Set<string>();
-  const socials = new Map<SocialPlatform, Set<string>>();
+const NON_VISIBLE_TAGS = new Set([
+  "script",
+  "style",
+  "noscript",
+  "svg",
+  "template",
+]);
+
+const SPACED_TAGS = new Set([
+  "br",
+  "a",
+  "p",
+  "div",
+  "span",
+  "li",
+  "td",
+  "th",
+  "tr",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "strong",
+  "em",
+  "b",
+  "i",
+  "small",
+  "label",
+  "button",
+  "section",
+  "article",
+  "header",
+  "footer",
+  "nav",
+  "ul",
+  "ol",
+  "dt",
+  "dd",
+  "figcaption",
+]);
+
+const MAX_VISIBLE_TEXT_CHARS = 220_000;
+
+export type ContactAccumulator = {
+  emails: Set<string>;
+  phones: Set<string>;
+  socials: Map<SocialPlatform, Set<string>>;
+  siteDomain?: string;
+};
+
+export function createContactAccumulator(siteDomain?: string): ContactAccumulator {
+  return {
+    emails: new Set<string>(),
+    phones: new Set<string>(),
+    socials: new Map<SocialPlatform, Set<string>>(),
+    siteDomain,
+  };
+}
+
+/**
+ * Zero-DOM streaming HTML contact extractor using htmlparser2.
+ * Replaces two full Cheerio DOM builds per page (~5-10x HTML RAM each) with a
+ * single linear pass so 512MB containers stay well below memory limits.
+ */
+export function feedHtmlIntoContacts(html: string, acc: ContactAccumulator): void {
+  if (!html) return;
+
+  const { emails, phones, socials, siteDomain } = acc;
 
   const addEmail = (raw: string) => {
     const e = cleanEmail(raw, siteDomain);
@@ -626,94 +684,148 @@ export function extractContactsFromPages(
     socials.get(s.platform)!.add(s.url);
   };
 
-  for (const html of pages) {
-    if (!html) continue;
-    const $ = load(html);
+  let suppressDepth = 0;
+  let inJsonLd = false;
+  let jsonLdParts: string[] = [];
+  const textParts: string[] = [];
+  let textLen = 0;
 
-    // 1. Cloudflare email obfuscation (<a data-cfemail="..."> or <span class="__cf_email__" data-cfemail="...">)
-    $("[data-cfemail]").each((_, el) => {
-      const hex = $(el).attr("data-cfemail");
-      if (hex) {
-        const decoded = decodeCloudflareEmail(hex);
+  const pushText = (chunk: string) => {
+    if (textLen >= MAX_VISIBLE_TEXT_CHARS) return;
+    const remaining = MAX_VISIBLE_TEXT_CHARS - textLen;
+    const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+    textParts.push(slice);
+    textLen += slice.length;
+  };
+
+  const parser = new Parser({
+    onopentag(name, attribs) {
+      if (attribs["data-cfemail"]) {
+        const decoded = decodeCloudflareEmail(attribs["data-cfemail"]);
         if (decoded) addEmail(decoded);
       }
-    });
 
-    // 2. Anchor href links (mailto, tel, Cloudflare email-protection path, social profiles)
-    $("a[href]").each((_, el) => {
-      const href = $(el).attr("href")?.trim();
-      if (!href) return;
-      if (/^mailto:/i.test(href)) {
-        addEmail(href);
-      } else if (/^tel:/i.test(href)) {
-        const p = cleanPhone(href);
-        if (p) phones.add(p);
-      } else if (/\/cdn-cgi\/l\/email-protection#/i.test(href)) {
-        const hex = href.split("#")[1];
-        if (hex) {
-          const decoded = decodeCloudflareEmail(hex);
-          if (decoded) addEmail(decoded);
+      if (name === "a" && attribs.href) {
+        const href = attribs.href.trim();
+        if (/^mailto:/i.test(href)) {
+          addEmail(href);
+        } else if (/^tel:/i.test(href)) {
+          const p = cleanPhone(href);
+          if (p) phones.add(p);
+        } else if (/\/cdn-cgi\/l\/email-protection#/i.test(href)) {
+          const hex = href.split("#")[1];
+          if (hex) {
+            const decoded = decodeCloudflareEmail(hex);
+            if (decoded) addEmail(decoded);
+          }
+        } else if (/^https?:\/\//i.test(href)) {
+          addSocial(href);
         }
-      } else if (/^https?:\/\//i.test(href)) {
-        addSocial(href);
       }
-    });
 
-    // 3. JSON-LD structured data (sameAs, email, telephone, contactPoint)
-    $('script[type="application/ld+json"]').each((_, el) => {
-      const text = $(el).text();
-      if (!text) return;
-      try {
-        collectJsonLdSignals(JSON.parse(text), siteDomain, emails, phones, socials);
-      } catch {
-        // Ignore invalid JSON-LD blocks
+      if (
+        name === "script" &&
+        attribs.type?.toLowerCase().includes("application/ld+json")
+      ) {
+        inJsonLd = true;
+        jsonLdParts = [];
       }
-    });
 
-    // 4. Inline mailto: references inside scripts/meta
-    const inlineMailto = html.match(/mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,14})/gi);
-    if (inlineMailto) {
-      for (const m of inlineMailto.slice(0, 15)) addEmail(m);
-    }
-
-    // 5. Visible text emails & phone extraction with explicit spacing between HTML elements
-    // (Prevents Cheerio's $.text() from gluing adjacent tags like "support@site.com" + "for help")
-    $("script, style, noscript, svg, template").remove();
-    const spacedHtml = ($.html() || "")
-      .replace(/<br\s*\/?>/gi, " ")
-      .replace(/<\/?(?:a|p|div|span|li|td|th|tr|h[1-6]|strong|em|b|i|small|label|button|section|article|header|footer|nav|ul|ol|dt|dd|figcaption)\b[^>]*>/gi, " ");
-    const rawText = decodeHtmlEntities(load(spacedHtml).text()).replace(/\s+/g, " ");
-
-    // Split any glued phone+email occurrences before matching
-    const gluedPairs = rawText.match(
-      /(\+?\d[\d\s().-]{7,18})(?=[a-zA-Z][a-zA-Z0-9._%+-]*@)/g,
-    );
-    if (gluedPairs) {
-      for (const gp of gluedPairs.slice(0, 10)) {
-        const p = cleanPhone(gp);
-        if (p) phones.add(p);
+      if (NON_VISIBLE_TAGS.has(name)) {
+        suppressDepth += 1;
+      } else if (suppressDepth === 0 && SPACED_TAGS.has(name)) {
+        pushText(" ");
       }
-    }
-
-    const emailMatches = rawText.match(
-      /[a-zA-Z][a-zA-Z0-9._%+-]*@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,14}/g,
-    );
-    if (emailMatches) {
-      for (const m of emailMatches.slice(0, 40)) addEmail(m);
-    }
-
-    const obfMatches = rawText.match(
-      /[a-zA-Z0-9._%+-]+\s*(?:\[at\]|\(at\))\s*[a-zA-Z0-9.-]+\s*(?:\[dot\]|\(dot\)|\.)\s*[a-zA-Z]{2,14}/gi,
-    );
-    if (obfMatches) {
-      for (const m of obfMatches.slice(0, 10)) {
-        const normalized = m
-          .replace(/\s*(?:\[at\]|\(at\))\s*/gi, "@")
-          .replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, ".");
-        addEmail(normalized);
+    },
+    ontext(text) {
+      if (inJsonLd) {
+        jsonLdParts.push(text);
+        return;
       }
+      if (suppressDepth === 0) {
+        pushText(text);
+      }
+    },
+    onclosetag(name) {
+      if (name === "script" && inJsonLd) {
+        inJsonLd = false;
+        const rawJson = jsonLdParts.join("").trim();
+        jsonLdParts = [];
+        if (rawJson && rawJson.length <= 200_000) {
+          try {
+            collectJsonLdSignals(
+              JSON.parse(rawJson),
+              siteDomain,
+              emails,
+              phones,
+              socials,
+            );
+          } catch {
+            // Ignore invalid JSON-LD blocks
+          }
+        }
+      }
+
+      if (NON_VISIBLE_TAGS.has(name) && suppressDepth > 0) {
+        suppressDepth -= 1;
+      } else if (suppressDepth === 0 && SPACED_TAGS.has(name)) {
+        pushText(" ");
+      }
+    },
+  });
+
+  parser.write(html);
+  parser.end();
+
+  // Inline mailto: references inside scripts/meta
+  const inlineMailto = html.match(
+    /mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,14})/gi,
+  );
+  if (inlineMailto) {
+    for (const m of inlineMailto.slice(0, 15)) addEmail(m);
+  }
+
+  // Visible text email & phone extraction (already space-separated across tags)
+  const rawText = decodeHtmlEntities(textParts.join("")).replace(/\s+/g, " ");
+  textParts.length = 0;
+
+  const gluedPairs = rawText.match(
+    /(\+?\d[\d\s().-]{7,18})(?=[a-zA-Z][a-zA-Z0-9._%+-]*@)/g,
+  );
+  if (gluedPairs) {
+    for (const gp of gluedPairs.slice(0, 10)) {
+      const p = cleanPhone(gp);
+      if (p) phones.add(p);
     }
   }
+
+  const emailMatches = rawText.match(
+    /[a-zA-Z][a-zA-Z0-9._%+-]*@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.[a-zA-Z]{2,14}/g,
+  );
+  if (emailMatches) {
+    for (const m of emailMatches.slice(0, 40)) addEmail(m);
+  }
+
+  const obfMatches = rawText.match(
+    /[a-zA-Z0-9._%+-]+\s*(?:\[at\]|\(at\))\s*[a-zA-Z0-9.-]+\s*(?:\[dot\]|\(dot\)|\.)\s*[a-zA-Z]{2,14}/gi,
+  );
+  if (obfMatches) {
+    for (const m of obfMatches.slice(0, 10)) {
+      const normalized = m
+        .replace(/\s*(?:\[at\]|\(at\))\s*/gi, "@")
+        .replace(/\s*(?:\[dot\]|\(dot\))\s*/gi, ".");
+      addEmail(normalized);
+    }
+  }
+}
+
+export function finalizeContacts(acc: ContactAccumulator): {
+  emails: string[];
+  phones: string[];
+  socialLinks: SocialLinks;
+  allSocials: string[];
+} {
+  const { emails, phones, socials, siteDomain } = acc;
 
   const rankedEmails = [...emails]
     .sort((a, b) => rankEmail(b, siteDomain) - rankEmail(a, siteDomain))
@@ -764,4 +876,20 @@ export function extractContactsFromPages(
     socialLinks,
     allSocials: [...new Set(allSocials)].slice(0, 14),
   };
+}
+
+export function extractContactsFromPages(
+  pages: string[],
+  siteDomain?: string,
+): {
+  emails: string[];
+  phones: string[];
+  socialLinks: SocialLinks;
+  allSocials: string[];
+} {
+  const acc = createContactAccumulator(siteDomain);
+  for (const html of pages) {
+    if (html) feedHtmlIntoContacts(html, acc);
+  }
+  return finalizeContacts(acc);
 }

@@ -13,6 +13,11 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      # Keep Node heap + native buffers strictly below Render Free 512MB RAM limit
+      - key: NODE_OPTIONS
+        value: --max-old-space-size=320 --expose-gc
+      - key: LEADSCOPE_CONCURRENCY
+        value: "4"
       # Render auto-generates a 256-bit base64 secret so encrypted proxy/API
       # credentials stay readable across restarts.
       - key: BYOK_ENCRYPTION_KEY

@@ -650,7 +650,7 @@ th button:hover {
   background: #f3f4f7;
   border-radius: 6px;
   padding: 5px 8px;
-  max-width: clamp(160px, 17vw, 280px);
+  max-width: clamp(200px, 22vw, 340px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1025,7 +1025,7 @@ form.row input,
     width: 37px;
   }
   .issue span {
-    max-width: 145px;
+    max-width: 210px;
   }
   .business b,
   .business small {

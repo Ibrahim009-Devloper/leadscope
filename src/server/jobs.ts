@@ -6,6 +6,7 @@ import {
   getProxyForWorker,
   recordProxyOutcome,
 } from "./proxy-manager";
+import { getConcurrencyLimit, waitForMemoryHeadroom } from "./memory-guard";
 import { classifyLeadTier, type ActivityEvent, type Lead, type WorkerState } from "@/model";
 
 export const WORKER_COUNT = 10;
@@ -148,7 +149,8 @@ export async function run(j: JobRecord) {
       return;
     }
 
-    const activeWorkersCount = Math.min(WORKER_COUNT, candidates.length);
+    const concurrency = getConcurrencyLimit(WORKER_COUNT);
+    const activeWorkersCount = Math.min(concurrency, candidates.length);
     const siteWord = candidates.length === 1 ? "website" : "websites";
     const workerWord = activeWorkersCount === 1 ? "worker" : "workers";
     pushActivity(
@@ -175,6 +177,7 @@ export async function run(j: JobRecord) {
           continue;
         }
         seenRoots.add(root);
+        await waitForMemoryHeadroom();
 
         const excludedProxies = new Set<string>();
         let proxy = getProxyForWorker(worker.id, excludedProxies);
@@ -362,10 +365,17 @@ export async function run(j: JobRecord) {
       worker.domain = undefined;
     };
 
-    const activeWorkers = Math.min(WORKER_COUNT, queue.length);
+    const activeWorkers = Math.min(concurrency, queue.length);
     await Promise.all(
       Array.from({ length: activeWorkers }, (_, idx) => runWorker(idx)),
     );
+
+    for (const w of workers) {
+      if (w.status === "idle") {
+        w.status = "done";
+        w.stage = "Standby";
+      }
+    }
 
     p.finishedAt = new Date().toISOString();
     pushActivity(

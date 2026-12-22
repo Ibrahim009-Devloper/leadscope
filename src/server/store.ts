@@ -72,7 +72,10 @@ const DATA_FILE = process.env.LEADSCOPE_DATA_FILE
   ? path.resolve(process.env.LEADSCOPE_DATA_FILE)
   : path.resolve(process.env.DATA_DIR || process.cwd(), ".leadscope-data.json");
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
-const MAX_AUDITS = 150;
+const MAX_AUDITS = 60;
+const MAX_JOBS = 25;
+const MAX_REPORTS = 40;
+const MAX_WORKSPACES = 100;
 
 let memory: StoreData | null = null;
 let writeSeq = 0;
@@ -95,13 +98,39 @@ function load(): StoreData {
     if (fs.existsSync(DATA_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8")) as Partial<StoreData>;
       memory = {
-        workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces : [],
-        jobs: Array.isArray(parsed.jobs) ? parsed.jobs : [],
-        audits: Array.isArray(parsed.audits) ? parsed.audits : [],
+        workspaces: Array.isArray(parsed.workspaces) ? parsed.workspaces.slice(-MAX_WORKSPACES) : [],
+        jobs: Array.isArray(parsed.jobs) ? parsed.jobs.slice(-MAX_JOBS) : [],
+        audits: Array.isArray(parsed.audits) ? parsed.audits.slice(-MAX_AUDITS) : [],
         results: Array.isArray(parsed.results) ? parsed.results : [],
-        reports: Array.isArray(parsed.reports) ? parsed.reports : [],
+        reports: Array.isArray(parsed.reports) ? parsed.reports.slice(-MAX_REPORTS) : [],
         proxies: Array.isArray(parsed.proxies) ? parsed.proxies : [],
       };
+      // Prune orphaned results from dropped jobs
+      const keptJobIds = new Set(memory.jobs.map((j) => j.id));
+      memory.results = memory.results.filter((r) => keptJobIds.has(r.job));
+
+      // Any job still Discovering/Auditing on fresh boot belonged to a restarted process;
+      // mark it Interrupted honestly rather than leaving workers stuck or claiming Completed.
+      let recoveredInterrupted = false;
+      for (const j of memory.jobs) {
+        if (j.status === "Discovering" || j.status === "Auditing") {
+          j.status = "Interrupted";
+          j.progress.finishedAt = j.progress.finishedAt || new Date().toISOString();
+          j.progress.note =
+            "Search was interrupted by a server restart before all stores finished. Start a new search to run remaining stores.";
+          if (Array.isArray(j.progress.workers)) {
+            j.progress.workers = j.progress.workers.map((w) =>
+              w.status === "working"
+                ? { ...w, status: "error", stage: "Interrupted by restart" }
+                : w,
+            );
+          }
+          recoveredInterrupted = true;
+        }
+      }
+      if (recoveredInterrupted) {
+        persist(memory, true);
+      }
       return memory;
     }
   } catch (err) {
@@ -213,6 +242,11 @@ export const store = {
       progress: structuredClone(input.progress),
     };
     db.jobs.push(job);
+    if (db.jobs.length > MAX_JOBS) {
+      db.jobs = db.jobs.slice(-MAX_JOBS);
+      const activeIds = new Set(db.jobs.map((x) => x.id));
+      db.results = db.results.filter((r) => activeIds.has(r.job));
+    }
     persist(db);
     return { ...job, progress: structuredClone(job.progress) };
   },
@@ -227,7 +261,10 @@ export const store = {
       ...(patch.status !== undefined ? { status: patch.status } : {}),
       ...(patch.progress !== undefined ? { progress: structuredClone(patch.progress) } : {}),
     };
-    const isTerminal = nextStatus === "Completed" || nextStatus === "Failed";
+    const isTerminal =
+      nextStatus === "Completed" ||
+      nextStatus === "Failed" ||
+      nextStatus === "Interrupted";
     persist(db, isTerminal);
   },
 
@@ -249,7 +286,7 @@ export const store = {
     const db = load();
     const slim: Lead = {
       ...structuredClone(data),
-      proof: data.proof ? data.proof.slice(0, 600) : undefined,
+      proof: data.proof ? data.proof.slice(0, 400) : undefined,
     };
     const record: AuditRecord = {
       id: crypto.randomUUID(),
@@ -258,6 +295,10 @@ export const store = {
       created: new Date().toISOString(),
       data: slim,
     };
+    // Replace existing cached audit for the same domain+country instead of duplicating
+    db.audits = db.audits.filter(
+      (a) => !(a.domain === domain && a.country === country),
+    );
     db.audits.push(record);
     if (db.audits.length > MAX_AUDITS) {
       db.audits = db.audits.slice(-MAX_AUDITS);
@@ -276,7 +317,7 @@ export const store = {
       data: slim,
     };
     db.results.push(record);
-    persist(db, true);
+    persist(db, false);
     return { ...record };
   },
 
@@ -361,6 +402,9 @@ export const store = {
       data: structuredClone(data),
     };
     db.reports.push(record);
+    if (db.reports.length > MAX_REPORTS) {
+      db.reports = db.reports.slice(-MAX_REPORTS);
+    }
     persist(db);
     return { ...record };
   },

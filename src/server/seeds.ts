@@ -31,7 +31,7 @@ const rawSeeds: Array<[string, string, string, string, StoreSize]> = [
   ["US", "www.imogeneandwillie.com", "Imogene + Willie", "clothing apparel denim fashion shopify", "small"],
   ["US", "www.3sixteen.com", "3sixteen", "clothing apparel denim menswear fashion shopify", "small"],
   ["US", "www.corridornyc.com", "Corridor NYC", "clothing apparel menswear fashion shirts shopify", "small"],
-  ["US", "www.richer-poorer.com", "Richer Poorer", "clothing apparel basics fashion loungewear shopify", "small"],
+  ["US", "www.katinusa.com", "Katin USA", "clothing apparel surf menswear fashion shopify", "small"],
   ["US", "www.alexmill.com", "Alex Mill", "clothing apparel fashion knitwear shirts shopify", "small"],
   ["US", "www.roark.com", "Roark", "clothing apparel outdoor menswear fashion shopify", "small"],
   ["US", "www.byltbasics.com", "BYLT Basics", "clothing apparel basics menswear fashion shopify", "mid"],

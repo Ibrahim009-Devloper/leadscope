@@ -3,9 +3,9 @@ import express from "express";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { createServer as createViteServer } from "vite";
 import { store } from "./src/server/store";
 import { createInitialWorkers, provider, run, seal, WORKER_COUNT } from "./src/server/jobs";
+import { getMemorySnapshot } from "./src/server/memory-guard";
 import { isValidDomain, normalizeDomain } from "./src/server/crawl-utils";
 import { fetchOpenPageRank } from "./src/server/opr";
 import {
@@ -68,7 +68,27 @@ async function startServer() {
   app.use(express.json({ limit: "3mb" }));
 
   app.get(["/health", "/api/health"], (_req, res) => {
-    res.status(200).json({ status: "ok", service: "leadscope", timestamp: new Date().toISOString() });
+    const mem = getMemorySnapshot();
+    res.status(200).json({
+      status: "ok",
+      service: "leadscope",
+      rssMb: mem.rssMb,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get("/favicon.ico", (_req, res) => {
+    const candidates = [
+      path.resolve(__dirname, "favicon.svg"),
+      path.resolve(__dirname, "dist", "favicon.svg"),
+      path.resolve(__dirname, "public", "favicon.svg"),
+    ];
+    const icon = candidates.find((p) => fs.existsSync(p));
+    if (icon) {
+      res.type("image/svg+xml").setHeader("Cache-Control", "public, max-age=86400").sendFile(icon);
+      return;
+    }
+    res.status(204).end();
   });
 
   app.get("/api/workspace", (req, res) => {
@@ -444,16 +464,78 @@ async function startServer() {
     fail("Unsupported action");
   });
 
+  app.all("/api/*", (_req, res) => {
+    res.status(404).json({ error: "API route not found." });
+  });
+
+  const renderNotFoundHtml = () => `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>404 • Leadscope</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      body{margin:0;font-family:Inter,system-ui,-apple-system,sans-serif;background:#f8fafc;color:#111827;display:grid;place-items:center;min-height:100vh;padding:24px}
+      main{max-width:420px;text-align:center;background:#fff;border:1px solid #e5e7eb;border-radius:16px;padding:36px 28px}
+      p.code{margin:0 0 8px;font-size:13px;font-weight:700;letter-spacing:.08em;color:#fb6043;text-transform:uppercase}
+      h1{margin:0 0 10px;font-size:24px}
+      p{margin:0 0 22px;color:#4b5563;line-height:1.5;font-size:14px}
+      a{display:inline-block;background:#111827;color:#fff;text-decoration:none;padding:10px 18px;border-radius:10px;font-size:14px;font-weight:600}
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="code">404</p>
+      <h1>Page not found</h1>
+      <p>The page you requested does not exist in Leadscope.</p>
+      <a href="/">Return to Lead explorer</a>
+    </main>
+  </body>
+</html>`;
+
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
+    app.get(["/", "/report/:id"], (req, res, next) => {
+      if (req.path.startsWith("/report/")) {
+        const id = req.params.id;
+        const exists = /^[a-f0-9-]{36}$/.test(id) && Boolean(store.getReport(id));
+        if (!exists) res.status(404);
+      }
+      next();
+    });
+    app.use((req, res, next) => {
+      const p = req.path;
+      const isKnown =
+        p === "/" ||
+        p.startsWith("/report/") ||
+        p.startsWith("/src/") ||
+        p.startsWith("/@") ||
+        p.startsWith("/node_modules/") ||
+        p.startsWith("/flags/") ||
+        p === "/favicon.svg" ||
+        /\.[a-z0-9]{1,8}$/i.test(p);
+      if (!isKnown) {
+        res.status(404).type("html").send(renderNotFoundHtml());
+        return;
+      }
+      next();
+    });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, "dist");
+    // Works both when run via tsx from repo root and via bundled dist/server.mjs
+    const distPath = fs.existsSync(path.resolve(__dirname, "index.html"))
+      ? __dirname
+      : path.resolve(__dirname, "dist");
     if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
+      app.use(express.static(distPath, { index: false }));
+      app.get("/", (_req, res) => {
+        res.sendFile(path.join(distPath, "index.html"));
+      });
       app.get("/report/:id", (req, res) => {
         const id = req.params.id;
         const exists = /^[a-f0-9-]{36}$/.test(id) && Boolean(store.getReport(id));
@@ -461,7 +543,7 @@ async function startServer() {
         res.sendFile(path.join(distPath, "index.html"));
       });
       app.get("*", (_req, res) => {
-        res.sendFile(path.join(distPath, "index.html"));
+        res.status(404).type("html").send(renderNotFoundHtml());
       });
     }
   }

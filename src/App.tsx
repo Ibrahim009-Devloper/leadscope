@@ -486,7 +486,12 @@ function LeadscopeWorkspace() {
         : state.rows.filter((r) => r.job === job).map((r) => r.data);
   const qualified = base.filter((l) => l.status === "qualified");
   const ls = base.filter(
-    (l) => view === 2 || filters[5] === "all" || l.status === filters[5],
+    (l) =>
+      view === 2 ||
+      filters[5] === "all" ||
+      (filters[5] === "actionable"
+        ? l.status === "qualified" || l.status === "pitch"
+        : l.status === filters[5]),
   );
   const p = current.progress;
   const readyProxiesCount = proxies.filter((x) => x.status === "ready").length;
@@ -520,6 +525,7 @@ function LeadscopeWorkspace() {
   const auditedBase = base.filter((l) => l.score !== null && typeof l.score === "number");
   const failedBase = base.filter((l) => l.score === null || typeof l.score !== "number");
   const pitchCount = base.filter((l) => l.status === "pitch").length;
+  const actionableCount = qualified.length + pitchCount;
   const healthyCount = base.filter((l) => l.status === "healthy").length;
   const liveEmails =
     p.emailsFound !== undefined
@@ -542,6 +548,7 @@ function LeadscopeWorkspace() {
     current.status === "Discovering"
       ? Math.max(1, Math.round(progressMax * 0.08))
       : Math.min(progressMax, Math.max(p.audited + p.failed, p.qualified));
+  const progressPct = Math.min(100, Math.round((progressVal / progressMax) * 100));
 
   const filtered = ls
     .filter(
@@ -772,7 +779,16 @@ function LeadscopeWorkspace() {
                   <h2>
                     {current.query} · {current.region}
                   </h2>
-                  <span className={"job-pill " + (isJobRunning ? "is-live" : current.status === "Failed" ? "is-err" : "is-done")}>
+                  <span
+                    className={
+                      "job-pill " +
+                      (isJobRunning
+                        ? "is-live"
+                        : current.status === "Failed" || current.status === "Interrupted"
+                          ? "is-err"
+                          : "is-done")
+                    }
+                  >
                     {isJobRunning && <i className="pulse-dot" />}
                     {isJobRunning ? `Scraping live · ${current.status}` : current.status}
                   </span>
@@ -796,14 +812,14 @@ function LeadscopeWorkspace() {
               <p className="job-sub">
                 {isJobRunning
                   ? current.status === "Discovering"
-                    ? "Searching Common Crawl index and preparing 10 parallel workers..."
-                    : `Crawling homepage, contact, about & support pages across 10 workers · ${auditedBase.length} of ${p.discovered || current.target} audited`
-                  : `${auditedBase.length} audited${failedBase.length > 0 ? ` + ${failedBase.length} failed` : ""} · ${qualified.length} qualified · ${pitchCount} worth pitching · ${healthyCount} healthy · ${liveEmails} with email · ${livePhones} with phone · ${liveSocials} with socials`}
+                    ? `Querying Common Crawl index and preparing ${p.workerCount || WORKER_TARGET} parallel workers...`
+                    : `${progressPct}% complete · ${auditedBase.length + failedBase.length} of ${p.discovered || current.target} stores checked across ${activeWorkersCount || p.workerCount || WORKER_TARGET} parallel workers`
+                  : `${auditedBase.length} audited${failedBase.length > 0 ? ` + ${failedBase.length} failed` : ""} · ${actionableCount} actionable (${qualified.length} qualified · ${pitchCount} worth pitching) · ${healthyCount} healthy · ${liveEmails} with email · ${livePhones} with phone · ${liveSocials} with socials`}
               </p>
               <div className="job-bar" role="progressbar" aria-valuenow={progressVal} aria-valuemax={progressMax}>
                 <div
                   className={"job-bar-fill" + (isJobRunning ? " animated" : "")}
-                  style={{ width: `${Math.min(100, Math.round((progressVal / progressMax) * 100))}%` }}
+                  style={{ width: `${progressPct}%` }}
                 />
               </div>
               <div className="kpi-grid">
@@ -911,17 +927,25 @@ function LeadscopeWorkspace() {
                       value={filters[5]}
                       onChange={(e) => change(5, e.target.value)}
                     >
-                      {["all", "qualified", "pitch", "healthy", "uncertain", "unknown"].map(
-                        (x) => (
-                          <option key={x} value={x}>
-                            {x === "all"
-                              ? failedBase.length > 0
-                                ? `All results (${auditedBase.length} audited + ${failedBase.length} failed)`
-                                : `All results (${auditedBase.length} audited)`
+                      {[
+                        "all",
+                        "actionable",
+                        "qualified",
+                        "pitch",
+                        "healthy",
+                        "uncertain",
+                        "unknown",
+                      ].map((x) => (
+                        <option key={x} value={x}>
+                          {x === "all"
+                            ? failedBase.length > 0
+                              ? `All results (${auditedBase.length} audited + ${failedBase.length} failed)`
+                              : `All results (${auditedBase.length} audited)`
+                            : x === "actionable"
+                              ? `Actionable prospects (${actionableCount})`
                               : `${formatTierLabel(x)} (${base.filter((l) => l.status === x).length})`}
-                          </option>
-                        ),
-                      )}
+                        </option>
+                      ))}
                     </select>
                   )}{" "}
                   {job === "demo" || view === 2 ? (
@@ -1171,6 +1195,7 @@ function LeadscopeWorkspace() {
                                 ? firstFinding.title
                                 : (l.issues[0] || "None detected")
                                     .replace(/^\[[^\]]+\]\s*/, "")
+                                    .replace(/\s*\[[^\]]+\]\s*\([^)]*\)$/, "")
                                     .replace(/\s*\([^)]*\)$/, "");
                               const tooltip = firstFinding
                                 ? `${firstFinding.url} | ${firstFinding.measured}, target: ${firstFinding.threshold}`
@@ -1679,7 +1704,7 @@ function LeadscopeWorkspace() {
                   </label>
                 </div>
                 <p>
-                  Qualified: score below {thresholdInput || 60} or 2+ critical issues. Worth pitching: score {thresholdInput || 60}–75 with 2+ real findings. Up to{" "}
+                  Audited stores are segmented into Qualified (score below {thresholdInput || 60} or 2+ critical issues), Worth pitching (score {thresholdInput || 60}–75 with 2+ real findings), and Healthy. Up to{" "}
                   {Math.min(400, Math.max(+target * 4, 0))} stores checked.
                 </p>
                 <label className="toggle">
